@@ -1,6 +1,7 @@
 """Document import for truchat: S3 -> Tika -> chunks -> Milvus (BM25 full-text search).
 
 GET                          list imported documents
+GET ?key=docs/a.pdf          full text and metadata of one document
 POST {"key": "docs/a.pdf"}   import a document already stored in the S3 data bucket
 POST {"name": "a.pdf", "file": "<base64>"}   upload to S3 under docs/, then import
 POST {"query": "...", "limit": 5}            search the imported documents
@@ -14,6 +15,7 @@ import re
 COLLECTION = "truchat_docs"
 PREFIX = "docs/"
 MAX_CHUNK = 1000
+MAX_TEXT = 200000
 OVERLAP = 150
 GENERIC_TYPES = (None, "", "binary/octet-stream", "application/octet-stream")
 PLACEHOLDER_TITLES = ("", "untitled", "untitled document", "document", "microsoft word document")
@@ -136,18 +138,32 @@ def pick_title(meta, key):
     return filename[:1000]
 
 
-def import_doc(ctx, key):
+def load_doc(ctx, key):
+    """Read a document from the S3 data bucket and extract its text and metadata with Tika."""
     obj = ctx.S3_CLIENT.get_object(Bucket=ctx.S3_DATA, Key=key)
     data = obj["Body"].read()
     ctype = content_type_for(key, obj.get("ContentType"))
     text = clean_text(ctx.TIKA.extract(data, ctype))
-    if not text:
-        return {"ok": False, "key": key, "error": "no text found in the document"}
     meta = {}
     try:
         meta = ctx.TIKA.metadata(data, ctype)
     except Exception:
         pass
+    return obj, data, ctype, text, meta
+
+
+def document_text(ctx, key):
+    obj, data, ctype, text, meta = load_doc(ctx, key)
+    return {"ok": True, "key": key, "title": pick_title(meta, key), "type": meta.get("Content-Type") or ctype,
+            "size": len(data), "author": meta.get("dc:creator") or "", "pages": meta.get("xmpTPg:NPages"),
+            "modified": meta.get("dcterms:modified") or str(obj.get("LastModified") or ""),
+            "chars": len(text), "truncated": len(text) > MAX_TEXT, "text": text[:MAX_TEXT]}
+
+
+def import_doc(ctx, key):
+    _, _, ctype, text, meta = load_doc(ctx, key)
+    if not text:
+        return {"ok": False, "key": key, "error": "no text found in the document"}
     title = pick_title(meta, key)
     chunks = chunk_text(text)
     m = ctx.MILVUS
@@ -169,6 +185,8 @@ def main(args, ctx=None):
     m = ctx.MILVUS
     try:
         if method == "GET":
+            if data.get("key"):
+                return document_text(ctx, str(data["key"]).strip())
             ensure_collection(m)
             return {"ok": True, "documents": list_docs(m)}
 
