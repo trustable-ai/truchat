@@ -71,9 +71,15 @@ class LLM:
                     sock.sendall(json.dumps(line).encode("utf-8"))
                     time.sleep(self.rate)
                 out += line
+        except OSError as e:
+            # the browser closed the stream
+            print("interrupted:", e)
         except Exception as e:
-            print(e)
-            print("interrupted")
+            print("AI request failed:", repr(e))
+            error = f"\nError: the AI server request failed ({e.__class__.__name__})\n"
+            if sock is not None:
+                sock.sendall(json.dumps(error).encode("utf-8"))
+            out += error
         if sock is not None:
             sock.close()
         return out
