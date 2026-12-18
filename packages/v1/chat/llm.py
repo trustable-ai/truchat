@@ -1,6 +1,6 @@
 from openai import OpenAI
 import os, socket, time, json, pathlib
-import docs_search
+import docs_search, mail_search
 
 # load the instruction file
 # the file format is:
@@ -32,6 +32,9 @@ class LLM:
         # services: ctx.MILVUS holds the documents imported by v1/docs
         self.milvus = getattr(ctx, "MILVUS", None)
         self.sources = []
+        # emails are searched only when the request carries a v1/mail session token
+        self.mail_token = str(args.get("mail_token") or "")
+        self.mail_account = mail_search.account_for(ctx, self.mail_token)
         # urls
         self.ai = OpenAI(base_url=self.base_url, api_key=self.api_key)
 
@@ -76,8 +79,11 @@ class LLM:
         return out
 
     def retrieve(self, inp):
-        """Add matching document excerpts as a system message before the question."""
-        self.sources = docs_search.search(self.milvus, inp)
+        """Add matching document and email excerpts as a system message before the question."""
+        self.sources = docs_search.search(self.milvus, inp) + mail_search.search(self.milvus, self.mail_account, inp)
+        if self.mail_token and not self.mail_account:
+            self.messages.append({"role": "system", "content":
+                "The user's email session has expired. If they ask about their emails, tell them to sign in to the mailbox again."})
         msg = docs_search.context_message(self.sources)
         if msg:
             self.messages.append({"role": "system", "content": msg})
