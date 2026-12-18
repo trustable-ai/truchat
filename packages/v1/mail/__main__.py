@@ -20,7 +20,7 @@ class TikaClient:
     r.raise_for_status()
     return r
   def extract(self, data, content_type=None):
-    return self._put("/tika", data, "text/plain", content_type).text
+    return self._put("/tika", data, "text/plain", content_type).content.decode("utf-8", "replace")
   def metadata(self, data, content_type=None):
     return self._put("/meta", data, "application/json", content_type).json()
   def version(self):
