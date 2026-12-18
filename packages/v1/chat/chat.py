@@ -8,11 +8,11 @@ def dump(args):
       if key.startswith("__"):
           print(f"{key}: {args[key]}")
 
-def chat(args):
+def chat(args, ctx=None):
   inp = args.get("input", "")
 
   try:
-    ai = llm.LLM(args)
+    ai = llm.LLM(args, ctx)
 
     if inp == "":
       out = ai.welcome(args)
@@ -26,4 +26,3 @@ def chat(args):
     out = f"Error: {str(e)}\n"
 
   return { "output": out, "streaming": True}
-
