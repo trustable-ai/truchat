@@ -19,6 +19,12 @@ class FakeRedis(dict):
     def delete(self, key):
         self.pop(key, None)
 
+    def hget(self, key, field):
+        return self.get(key, {}).get(field)
+
+    def hset(self, key, field, value):
+        self.setdefault(key, {})[field] = value
+
 
 class FakeMilvus:
     def __init__(self):
@@ -126,6 +132,13 @@ def test_renumbered_mailbox_starts_again(app):
     token = login(app)["token"]
     app.call(action="sync", token=token)
     app.server.validity = b"2"
+    assert len(app.call(action="sync", token=token)["imported"]) == 3
+
+
+def test_forget_allows_a_new_import(app):
+    token = login(app)["token"]
+    app.call(action="sync", token=token)
+    assert app.call("delete", token=token)["ok"]
     assert len(app.call(action="sync", token=token)["imported"]) == 3
 
 

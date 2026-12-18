@@ -345,8 +345,9 @@ def number(data, name, default, low, high):
         raise UserError(f"{name} must be a number")
 
 
-def sync_key(ctx, account, mailbox):
-    return f"{ctx.REDIS_PREFIX or ''}mail-sync:{account}:{hashlib.sha256(mailbox.encode()).hexdigest()[:16]}"
+def sync_key(ctx, account):
+    """One hash per account, mailbox -> last imported uid. The platform does not allow SCAN."""
+    return f"{ctx.REDIS_PREFIX or ''}mail-sync:{account}"
 
 
 def sync(ctx, record, data):
@@ -355,9 +356,9 @@ def sync(ctx, record, data):
     deadline = started + TIME_BUDGET
     mailbox = str(data.get("mailbox") or "INBOX").strip()
     limit, days = number(data, "limit", 10, 1, MAX_BATCH), number(data, "days", 30, 1, 3650)
-    m, key = ctx.MILVUS, sync_key(ctx, record["account"], mailbox)
+    m, key = ctx.MILVUS, sync_key(ctx, record["account"])
     ensure_collection(m)
-    state = json.loads(ctx.REDIS.get(key) or "{}")
+    state = json.loads(ctx.REDIS.hget(key, mailbox) or "{}")
     imported, problems = [], []
     conn = connect(record)
     try:
@@ -383,7 +384,7 @@ def sync(ctx, record, data):
                     imported.append({"uid": uid, "subject": header(msg, "subject"), "attachments": [n for n, _ in attachments]})
                     problems += [{"uid": uid, "error": p} for p in bad]
             done += 1
-            ctx.REDIS.set(key, json.dumps({"validity": validity, "last_uid": uid}))
+            ctx.REDIS.hset(key, mailbox, json.dumps({"validity": validity, "last_uid": uid}))
     finally:
         close(conn)
     return {"ok": True, "mailbox": mailbox, "imported": imported, "remaining": len(uids) - done,
@@ -393,8 +394,7 @@ def sync(ctx, record, data):
 def forget(ctx, record):
     ensure_collection(ctx.MILVUS)
     ctx.MILVUS.delete(COLLECTION, filter=f'account == {quote(record["account"])}')
-    for key in list(ctx.REDIS.scan_iter(f"{ctx.REDIS_PREFIX or ''}mail-sync:{record['account']}:*")):
-        ctx.REDIS.delete(key)
+    ctx.REDIS.delete(sync_key(ctx, record["account"]))
     return {"ok": True}
 
 
