@@ -8,6 +8,13 @@ import types, os, chat
 
 builder = []
 ## build-context ##
+#--param REDIS_URL "$REDIS_URL"
+#--param REDIS_PREFIX "$REDIS_PREFIX"
+import redis
+def init_redis(args, ctx):
+  ctx.REDIS = redis.from_url(args.get("REDIS_URL", os.getenv("REDIS_URL")), decode_responses=True)
+  ctx.REDIS_PREFIX = args.get("REDIS_PREFIX", os.getenv("REDIS_PREFIX"))
+builder.append(init_redis)
 #--param MILVUS_HOST "$MILVUS_HOST"
 #--param MILVUS_PORT "$MILVUS_PORT"
 #--param MILVUS_DB_NAME "$MILVUS_DB_NAME"
