@@ -2,7 +2,7 @@
 
 GET                          list imported documents
 GET ?key=docs/a.pdf          full text and metadata of one document
-POST {"key": "docs/a.pdf"}   import a document already stored in the S3 data bucket
+POST {"key": "docs/a.pdf"}   import a document already stored in S3 under docs/
 POST {"name": "a.pdf", "file": "<base64>"}   upload to S3 under docs/, then import
 POST {"query": "...", "limit": 5}            search the imported documents
 DELETE {"key": "docs/a.pdf"} remove a document from the index (the S3 object stays)
@@ -174,8 +174,16 @@ def import_doc(ctx, key):
             "chars": len(text), "chunks": len(chunks), "replaced_chunks": removed}
 
 
+def document_key(value):
+    """Only objects under docs/ are documents: the rest of the bucket must stay private."""
+    key = str(value or "").strip()
+    if not key.startswith(PREFIX) or key == PREFIX or ".." in key.split("/"):
+        raise ValueError(f"key must be a document under {PREFIX}")
+    return key
+
+
 def safe_name(name):
-    name = name.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    name = name.replace("\\", "/").rsplit("/", 1)[-1].strip().lstrip(".")
     return re.sub(r"[^A-Za-z0-9._ -]", "_", name)[:200]
 
 
@@ -186,7 +194,7 @@ def main(args, ctx=None):
     try:
         if method == "GET":
             if data.get("key"):
-                return document_text(ctx, str(data["key"]).strip())
+                return document_text(ctx, document_key(data["key"]))
             ensure_collection(m)
             return {"ok": True, "documents": list_docs(m)}
 
@@ -214,7 +222,7 @@ def main(args, ctx=None):
                 ctx.S3_CLIENT.put_object(Bucket=ctx.S3_DATA, Key=key, Body=base64.b64decode(data["file"]), **extra)
                 return import_doc(ctx, key)
             if data.get("key"):
-                return import_doc(ctx, str(data["key"]).strip())
+                return import_doc(ctx, document_key(data["key"]))
             return {"ok": False, "error": "send key, file+name, or query"}
 
         return {"ok": False, "error": f"method {method} not supported"}
