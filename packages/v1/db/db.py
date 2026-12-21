@@ -4,18 +4,18 @@ Every call except login needs the session token, as "Authorization: Bearer <toke
 
 POST {"action": "login", "engine": "postgresql|mysql|sqlserver|oracle", "host", "port", "database", "username", "password", "tls"}
 POST {"action": "login", "engine": "sqlite", "file": "<base64>"}
+     files over 700 KB are sent in parts, with "upload", "part" and "parts": see uploads.py
      returns {"token"}; for Oracle, "database" is the service name
 POST {"action": "tables"}                                       tables of the remote database
 POST {"action": "import", "schema", "table", "limit": 1000}     copy a table; importing it again replaces the copy
 POST {"action": "search", "query": "...", "limit": 5}           search the imported rows
-POST {"action": "logout"}
+POST {"action": "logout"}                                       also deletes an uploaded SQLite file
 GET                                                             imported tables
 GET ?schema=...&table=...&offset=0&limit=50                     rows of an imported table
 DELETE {"schema", "table"}                                      delete one copy, or every copy without "table"
 
 The remote database is only read.
 """
-import base64
 import hashlib
 import ipaddress
 import json
@@ -28,6 +28,7 @@ import traceback
 
 import databases
 import storage
+import uploads
 
 SESSION_TTL = 8 * 3600
 MAX_ROWS = 5000
@@ -119,18 +120,26 @@ class Remote:
         return databases.list_tables(self.conn, self.record)
 
 
+def drop_file(ctx, record):
+    """An uploaded SQLite database is kept only while its session needs it."""
+    if record.get("key"):
+        ctx.S3_CLIENT.delete_object(Bucket=ctx.S3_DATA, Key=record["key"])
+
+
 def login(ctx, data):
     engine = str(data.get("engine") or "").strip().lower()
     if engine == "sqlite":
         try:
-            content = base64.b64decode(str(data.get("file") or ""), validate=True)
-        except ValueError:
-            content = b""
+            content, reply = uploads.receive(ctx, data)
+        except ValueError as e:
+            raise UserError(f"Invalid file: {e}")
+        if reply:
+            return reply
         if not content.startswith(b"SQLite format 3\0"):
             raise UserError("file must be a SQLite database, in base64")
         # the content is the credential: only who has the same file gets the same account
         account = digest("sqlite", hashlib.sha256(content).hexdigest())
-        record = {"engine": engine, "key": f"{SQLITE_PREFIX}{account}.db", "account": account}
+        record = {"engine": engine, "key": f"{SQLITE_PREFIX}{secrets.token_hex(16)}.db", "account": account}
         ctx.S3_CLIENT.put_object(Bucket=ctx.S3_DATA, Key=record["key"], Body=content)
     elif engine in databases.PORTS:
         missing = [k for k in ("host", "database", "username", "password") if not data.get(k)]
@@ -146,6 +155,7 @@ def login(ctx, data):
         with Remote(ctx, record) as remote:
             tables = len(remote.tables())
     except Exception as e:
+        drop_file(ctx, record)
         print("database login failed:", engine, e.__class__.__name__)
         reason = str(e).replace(record.get("password") or "\0", "***").strip().split("\n")[0][:200]
         raise UserError(f"Could not open the database: {reason}")
@@ -177,7 +187,9 @@ def handle(args, ctx):
         return login(ctx, data)
     token = request_token(args, data)
     if method == "POST" and action == "logout":
-        if token:
+        raw = ctx.REDIS.get(session_key(ctx, token)) if token else None
+        if raw:
+            drop_file(ctx, json.loads(raw))
             ctx.REDIS.delete(session_key(ctx, token))
         return {"ok": True}
     raw = ctx.REDIS.get(session_key(ctx, token)) if token else None
