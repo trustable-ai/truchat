@@ -4,13 +4,15 @@ GET                          list imported documents
 GET ?key=docs/a.pdf          full text and metadata of one document
 POST {"key": "docs/a.pdf"}   import a document already stored in S3 under docs/
 POST {"name": "a.pdf", "file": "<base64>"}   upload to S3 under docs/, then import
+     files over 700 KB are sent in parts, with "upload", "part" and "parts": see uploads.py
 POST {"query": "...", "limit": 5}            search the imported documents
 DELETE {"key": "docs/a.pdf"} remove a document from the index (the S3 object stays)
 """
-import base64
 import json
 import mimetypes
 import re
+
+import uploads
 
 COLLECTION = "truchat_docs"
 PREFIX = "docs/"
@@ -214,12 +216,15 @@ def main(args, ctx=None):
                 name = safe_name(str(data.get("name") or ""))
                 if not name:
                     return {"ok": False, "error": "name is required with file"}
+                content, reply = uploads.receive(ctx, data)
+                if reply:
+                    return reply
                 key = PREFIX + name
                 extra = {}
                 ctype = mimetypes.guess_type(name)[0]
                 if ctype:
                     extra["ContentType"] = ctype
-                ctx.S3_CLIENT.put_object(Bucket=ctx.S3_DATA, Key=key, Body=base64.b64decode(data["file"]), **extra)
+                ctx.S3_CLIENT.put_object(Bucket=ctx.S3_DATA, Key=key, Body=content, **extra)
                 return import_doc(ctx, key)
             if data.get("key"):
                 return import_doc(ctx, document_key(data["key"]))
