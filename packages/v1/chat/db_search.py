@@ -25,7 +25,7 @@ def search(milvus, account, query):
         return []
 
     def find(kind, limit):
-        hits = milvus.search(COLLECTION, data=[query], anns_field="sparse", limit=limit,
+        hits = milvus.search(COLLECTION, data=[query], anns_field="sparse", limit=limit, consistency_level="Strong",
                              filter=f'account == "{account}" and kind == "{kind}"',
                              output_fields=["source_schema", "source_table", "row_no", "text"], search_params={"metric_type": "BM25"})
         for h in hits[0]:

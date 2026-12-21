@@ -134,7 +134,7 @@ def rows_page(pg, account, schema, table, offset, limit):
 
 def search(m, account, query, limit):
     m.load_collection(COLLECTION)
-    hits = m.search(COLLECTION, data=[query], anns_field="sparse", limit=limit, filter=where(account),
+    hits = m.search(COLLECTION, data=[query], anns_field="sparse", limit=limit, filter=where(account), consistency_level="Strong",
                     output_fields=["source_schema", "source_table", "kind", "row_no", "text"], search_params={"metric_type": "BM25"})
     return [{"schema": h["entity"]["source_schema"], "table": h["entity"]["source_table"], "kind": h["entity"]["kind"],
              "row": h["entity"]["row_no"], "text": h["entity"]["text"], "score": round(h["distance"], 3)} for h in hits[0]]
