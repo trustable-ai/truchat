@@ -9,7 +9,7 @@ POST {"key": "docs/<owner>/a.pdf"}   import again a document of the user already
 POST {"name": "a.pdf", "file": "<base64>"}   upload to S3 under docs/<owner>/, then import
      files over 700 KB are sent in parts, with "upload", "part" and "parts": see uploads.py
 POST {"query": "...", "limit": 5}            search the user's documents
-DELETE {"key": "docs/<owner>/a.pdf"} remove a document from the index (the S3 object stays)
+DELETE {"key": "docs/<owner>/a.pdf"} delete a document: its file and its index entries
 """
 import json
 import mimetypes
@@ -249,11 +249,14 @@ def main(args, ctx=None):
             return {"ok": True, "documents": list_docs(m, owner)}
 
         if method == "DELETE":
-            key = str(data.get("key", "")).strip()
-            if not key:
+            if not str(data.get("key", "")).strip():
                 return {"ok": False, "error": "key is required"}
+            key = document_key(data["key"], owner)
             ensure_collection(m)
-            return {"ok": True, "key": key, "deleted_chunks": delete_doc(m, owner, key)}
+            removed = delete_doc(m, owner, key)
+            # the file too: "delete" must not leave the document readable with GET ?key=
+            ctx.S3_CLIENT.delete_object(Bucket=ctx.S3_DATA, Key=key)
+            return {"ok": True, "key": key, "deleted_chunks": removed}
 
         if method == "POST":
             if data.get("query"):
