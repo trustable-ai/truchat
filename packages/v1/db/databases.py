@@ -44,7 +44,12 @@ ORDER BY c.owner, c.table_name, c.column_id""",
 
 
 def connect(record):
-    """record: engine, host, port, database, username, password, tls; or engine "sqlite" and path."""
+    """record: engine, host, port, database, username, password, tls; or engine "sqlite" and path.
+
+    "address", when given, is the address of host already checked by the caller: the connection goes there,
+    so a name that resolves differently a moment later cannot lead elsewhere (with TLS, MySQL, SQL Server
+    and Oracle still need the name to verify the certificate).
+    """
     engine = record["engine"]
     tls = bool(record.get("tls"))
     if engine == "sqlite":
@@ -56,9 +61,13 @@ def connect(record):
         return conn
     host, port, database = record["host"], int(record["port"]), record["database"]
     user, password = record["username"], record["password"]
+    address = record.get("address") or host
+    target = host if tls else address
     if engine == "postgresql":
         import psycopg
         extra = {"sslmode": "verify-full", "sslrootcert": "system"} if tls else {}
+        if address != host:
+            extra["hostaddr"] = address
         conn = psycopg.connect(host=host, port=port, dbname=database, user=user, password=password,
                                connect_timeout=CONNECT_TIMEOUT, options=f"-c statement_timeout={QUERY_TIMEOUT * 1000}", **extra)
         conn.read_only = True
@@ -66,7 +75,7 @@ def connect(record):
     if engine == "mysql":
         import pymysql
         extra = {"ssl": ssl.create_default_context()} if tls else {}
-        conn = pymysql.connect(host=host, port=port, database=database, user=user, password=password, charset="utf8mb4",
+        conn = pymysql.connect(host=target, port=port, database=database, user=user, password=password, charset="utf8mb4",
                                connect_timeout=CONNECT_TIMEOUT, read_timeout=QUERY_TIMEOUT, write_timeout=QUERY_TIMEOUT, **extra)
         with conn.cursor() as cur:
             cur.execute("SET SESSION TRANSACTION READ ONLY")
@@ -75,12 +84,12 @@ def connect(record):
         import pytds
         extra = {"cafile": ssl.get_default_verify_paths().openssl_cafile, "validate_host": True} if tls else {}
         # SQL Server has no read-only transactions: only the SELECTs of this module are sent
-        return pytds.connect(dsn=host, port=port, database=database, user=user, password=password, readonly=True,
+        return pytds.connect(dsn=target, port=port, database=database, user=user, password=password, readonly=True,
                              login_timeout=CONNECT_TIMEOUT, timeout=QUERY_TIMEOUT, **extra)
     if engine == "oracle":
         import oracledb
         oracledb.defaults.fetch_lobs = False
-        conn = oracledb.connect(user=user, password=password, host=host, port=port, service_name=database,
+        conn = oracledb.connect(user=user, password=password, host=target, port=port, service_name=database,
                                 protocol="tcps" if tls else "tcp", tcp_connect_timeout=CONNECT_TIMEOUT)
         conn.call_timeout = QUERY_TIMEOUT * 1000
         with conn.cursor() as cur:

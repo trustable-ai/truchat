@@ -1,18 +1,20 @@
-"""Retrieve rows and table summaries imported by v1/db, only for the signed-in database."""
+"""Retrieve rows and table summaries imported by v1/db, only for the signed-in user's database session."""
 import json
+
+import session
 
 COLLECTION = "truchat_db"
 TOP_ROWS = 6
 TOP_TABLES = 3
 
 
-def account_for(ctx, token):
-    """Return the account id of an open v1/db session, or None."""
+def account_for(ctx, owner):
+    """Return the account id of the v1/db session of a signed-in user (owner "u<id>"), or None."""
     store = getattr(ctx, "REDIS", None)
-    if store is None or not token:
+    if store is None or not owner:
         return None
     try:
-        raw = store.get(f"{ctx.REDIS_PREFIX or ''}db-session:{token}")
+        raw = store.get(session.redis_key(ctx, f"db-session:{owner}"))
         return json.loads(raw).get("account") if raw else None
     except Exception as e:
         print("database session lookup failed:", e)
@@ -33,7 +35,7 @@ def search(milvus, account, query):
             name = ".".join(p for p in (e["source_schema"], e["source_table"]) if p)
             where = "summary" if kind == "summary" else f"row {e['row_no'] + 1}"
             if h["distance"]:
-                yield {"key": f"{name}/{where}", "title": f"Database table {name}, {where}", "text": e["text"], "score": h["distance"]}
+                yield {"source": "db", "key": f"{name}/{where}", "title": f"Database table {name}, {where}", "text": e["text"], "score": h["distance"]}
 
     try:
         if not milvus.has_collection(COLLECTION):

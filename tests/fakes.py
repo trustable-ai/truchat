@@ -1,8 +1,9 @@
-"""In-memory stand-ins for Redis, PostgreSQL (truchat_users only) and Milvus, for unit tests.
+"""In-memory stand-ins for Redis, PostgreSQL (truchat_users, truchat_db_*), Milvus and S3, for unit tests.
 
 They follow the real services where the actions depend on them: Milvus filters ("a == x and b >= 1"),
 VARCHAR limits counted in bytes, Redis expiry, and a unique username in PostgreSQL.
 """
+import datetime
 import io
 import json
 import re
@@ -145,11 +146,14 @@ class FakeMilvus:
             for field, size in self.limits.items():
                 if len(str(row.get(field, "")).encode()) > size:
                     raise RuntimeError(f"length of varchar field {field} exceeds max length")
+        ids = []
         for row in rows:
             self.rows[self.next_id] = {"id": self.next_id, **row}
+            ids.append(self.next_id)
             self.next_id += 1
+        return {"insert_count": len(ids), "ids": ids}
 
-    def query(self, name, filter="", output_fields=(), limit=16384):
+    def query(self, name, filter="", output_fields=(), limit=16384, **_):
         found = [r for r in self.rows.values() if matches(r, filter)][:limit]
         return [{k: r.get(k) for k in ("id", *output_fields)} for r in found]
 
@@ -173,14 +177,102 @@ class FakeMilvus:
 
 
 class FakeS3:
-    def __init__(self, files=None):
+    """Objects in one bucket. list_objects_v2 returns pages of page_size keys, as S3 does with 1000."""
+
+    def __init__(self, files=None, page_size=1000):
         self.files = dict(files or {})
+        self.modified = {k: self.now() for k in self.files}
+        self.page_size, self.listings = page_size, 0
+
+    @staticmethod
+    def now():
+        return datetime.datetime.now(datetime.timezone.utc)
 
     def get_object(self, Bucket, Key):
         return {"Body": io.BytesIO(self.files[Key]), "ContentType": "text/plain"}
 
     def put_object(self, Bucket, Key, Body, **_):
         self.files[Key] = Body
+        self.modified[Key] = self.now()
 
     def delete_object(self, Bucket, Key):
         self.files.pop(Key, None)
+        self.modified.pop(Key, None)
+
+    def age(self, key, seconds):
+        """Pretend the object was written seconds ago."""
+        self.modified[key] = self.now() - datetime.timedelta(seconds=seconds)
+
+    def list_objects_v2(self, Bucket, Prefix="", ContinuationToken=None, **_):
+        self.listings += 1
+        # the token marks the last key returned, so deleting listed keys does not shift the next page
+        keys = sorted(k for k in self.files if k.startswith(Prefix) and k > (ContinuationToken or ""))
+        page, more = keys[:self.page_size], len(keys) > self.page_size
+        reply = {"KeyCount": len(page), "IsTruncated": more,
+                 "Contents": [{"Key": k, "LastModified": self.modified[k], "Size": len(self.files[k])} for k in page]}
+        if not page:
+            del reply["Contents"]  # as S3 does
+        if more:
+            reply["NextContinuationToken"] = page[-1]
+        return reply
+
+
+class FakeTables:
+    """PostgreSQL with the truchat_db_tables and truchat_db_rows tables of v1/db (storage.py)."""
+
+    def __init__(self):
+        self.tables, self.rows, self.commits, self.rollbacks = {}, {}, 0, 0
+
+    def cursor(self):
+        return _TablesCursor(self)
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+
+class _TablesCursor:
+    def __init__(self, pg):
+        self.pg, self.result = pg, []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def execute(self, sql, params=()):
+        sql = " ".join(sql.split())
+        if sql.startswith("CREATE TABLE"):
+            return
+        if sql.startswith("DELETE FROM"):
+            target = self.pg.rows if "truchat_db_rows" in sql else self.pg.tables
+            for key in [k for k in target if k[:len(params)] == tuple(params)]:
+                del target[key]
+            return
+        if sql.startswith("INSERT INTO truchat_db_tables"):
+            account, schema, table, columns, count, truncated = params
+            self.pg.tables[(account, schema, table)] = (json.loads(columns), count, truncated, FakeS3.now())
+            return
+        if sql.startswith("INSERT INTO truchat_db_rows"):
+            account, schema, table, row_no, data = params
+            self.pg.rows[(account, schema, table, row_no)] = json.loads(data)
+            return
+        if sql.startswith("SELECT source_schema, source_table, columns"):
+            self.result = sorted((s, t, *v) for (a, s, t), v in self.pg.tables.items() if a == params[0])
+            return
+        if sql.startswith("SELECT data FROM truchat_db_rows"):
+            account, schema, table, offset, limit = params
+            found = sorted((k[3], v) for k, v in self.pg.rows.items() if k[:3] == (account, schema, table))
+            self.result = [(v,) for _, v in found[offset:offset + limit]]
+            return
+        raise AssertionError(f"unexpected SQL: {sql}")
+
+    def executemany(self, sql, rows):
+        for params in rows:
+            self.execute(sql, params)
+
+    def fetchall(self):
+        return self.result

@@ -58,7 +58,9 @@ def main(args):
   try:
     ctx = types.SimpleNamespace()
     for fn in builder: fn(args, ctx)
-    return { "body": db.main(args, ctx=ctx) }
+    result = db.main(args, ctx=ctx)
+    status = result.pop("status", None) if isinstance(result, dict) else None
+    return {"body": result, **({"statusCode": status} if status else {})}
   except Exception as e:
     import traceback
     traceback.print_exc()

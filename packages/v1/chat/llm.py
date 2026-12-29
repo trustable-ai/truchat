@@ -39,9 +39,9 @@ class LLM:
         # emails are searched only when the request carries a v1/mail session token
         self.mail_token = str(args.get("mail_token") or "")
         self.mail_account = mail_search.account_for(ctx, self.mail_token)
-        # imported databases: the same, with a v1/db session token
-        self.db_token = str(args.get("db_token") or "")
-        self.db_account = db_search.account_for(ctx, self.db_token)
+        # imported databases: when the request asks for them ("db": true), from the signed-in user's v1/db session
+        self.db = args.get("db") in (True, "true", 1, "1")
+        self.db_account = db_search.account_for(ctx, self.owner) if self.db else None
         # urls
         self.ai = OpenAI(base_url=self.base_url, api_key=self.api_key)
 
@@ -93,8 +93,10 @@ class LLM:
 
     def retrieve(self, inp):
         """Add matching document, email and database excerpts as a system message before the question."""
-        self.sources = docs_search.search(self.milvus, self.owner, inp) + mail_search.search(self.milvus, self.mail_account, inp) \
-            + db_search.search(self.milvus, self.db_account, inp)
+        mail = [{"source": "mail", **r} for r in mail_search.search(self.milvus, self.mail_account, inp)]
+        found = docs_search.search(self.milvus, self.owner, inp) + mail + db_search.search(self.milvus, self.db_account, inp)
+        # only the excerpts that fit, numbered as the model sees them: sources[i - 1] is the excerpt cited as [i]
+        self.sources = docs_search.excerpts(found)
         msg = docs_search.context_message(self.sources)
         if msg:
             self.messages.append({"role": "system", "content": msg})
@@ -103,7 +105,7 @@ class LLM:
         """Tell the user which sign-in has expired: not left to the model, which may forget it."""
         if self.mail_token and not self.mail_account:
             yield "Your email session has expired: sign in to the mailbox again to use your emails.\n\n"
-        if self.db_token and not self.db_account:
+        if self.db and not self.db_account:
             yield "Your database session has expired: sign in to the database again to use its data.\n\n"
 
     def _ask(self, inp):
