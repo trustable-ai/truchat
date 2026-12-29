@@ -17,10 +17,18 @@ class FakeRedis:
     def get(self, key):
         return self.data.get(key)
 
-    def set(self, key, value, ex=None):
+    def set(self, key, value, ex=None, keepttl=False):
         self.data[key] = str(value)
         if ex:
             self.ttl[key] = ex
+        elif not keepttl:
+            self.ttl.pop(key, None)
+
+    def hget(self, key, field):
+        return self.data.get(key, {}).get(field)
+
+    def hset(self, key, field, value):
+        self.data.setdefault(key, {})[field] = str(value)
 
     def delete(self, *keys):
         for k in keys:

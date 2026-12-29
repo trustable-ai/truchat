@@ -1,17 +1,23 @@
-"""Retrieve excerpts of the emails imported by v1/mail, only for the signed-in mailbox."""
+"""Retrieve excerpts of the emails imported by v1/mail, only for the signed-in user's own mailbox.
+
+v1/mail keeps one mailbox session per truchat user in Redis, under mail-session:<owner>; its "account" id
+tags that user's imported emails in Milvus. No signed-in user, no mailbox session: no emails.
+"""
 import json
+
+import session
 
 COLLECTION = "truchat_mail"
 TOP_K = 4
 
 
-def account_for(ctx, token):
-    """Return the account id of an open v1/mail session, or None."""
+def account_for(ctx, owner):
+    """Return the account id of the user's open v1/mail session, or None."""
     store = getattr(ctx, "REDIS", None)
-    if store is None or not token:
+    if store is None or not owner:
         return None
     try:
-        raw = store.get(f"{ctx.REDIS_PREFIX or ''}session:{token}")
+        raw = store.get(session.redis_key(ctx, f"mail-session:{owner}"))
         return json.loads(raw).get("account") if raw else None
     except Exception as e:
         print("mail session lookup failed:", e)
