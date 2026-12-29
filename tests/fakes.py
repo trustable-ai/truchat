@@ -3,6 +3,7 @@
 They follow the real services where the actions depend on them: Milvus filters ("a == x and b >= 1"),
 VARCHAR limits counted in bytes, Redis expiry, and a unique username in PostgreSQL.
 """
+import datetime
 import io
 import json
 import re
@@ -181,14 +182,41 @@ class FakeMilvus:
 
 
 class FakeS3:
-    def __init__(self, files=None):
+    """Objects in one bucket. list_objects_v2 returns pages of page_size keys, as S3 does with 1000."""
+
+    def __init__(self, files=None, page_size=1000):
         self.files = dict(files or {})
+        self.modified = {k: self.now() for k in self.files}
+        self.page_size, self.listings = page_size, 0
+
+    @staticmethod
+    def now():
+        return datetime.datetime.now(datetime.timezone.utc)
 
     def get_object(self, Bucket, Key):
         return {"Body": io.BytesIO(self.files[Key]), "ContentType": "text/plain"}
 
     def put_object(self, Bucket, Key, Body, **_):
         self.files[Key] = Body
+        self.modified[Key] = self.now()
 
     def delete_object(self, Bucket, Key):
         self.files.pop(Key, None)
+        self.modified.pop(Key, None)
+
+    def age(self, key, seconds):
+        """Pretend the object was written seconds ago."""
+        self.modified[key] = self.now() - datetime.timedelta(seconds=seconds)
+
+    def list_objects_v2(self, Bucket, Prefix="", ContinuationToken=None, **_):
+        self.listings += 1
+        # the token marks the last key returned, so deleting listed keys does not shift the next page
+        keys = sorted(k for k in self.files if k.startswith(Prefix) and k > (ContinuationToken or ""))
+        page, more = keys[:self.page_size], len(keys) > self.page_size
+        reply = {"KeyCount": len(page), "IsTruncated": more,
+                 "Contents": [{"Key": k, "LastModified": self.modified[k], "Size": len(self.files[k])} for k in page]}
+        if not page:
+            del reply["Contents"]  # as S3 does
+        if more:
+            reply["NextContinuationToken"] = page[-1]
+        return reply

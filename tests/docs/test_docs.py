@@ -52,6 +52,7 @@ def as_user(ctx, uid, name):
         return docs.main({"__ow_method": method, "__ow_headers": {"authorization": f"Bearer {token}"}, **body}, ctx)
     run.files = ctx.S3_CLIENT.files
     run.token = token
+    run.ctx = ctx
     return run
 
 
@@ -105,9 +106,23 @@ def test_users_cannot_read_or_import_another_users_documents(alice, bob):
 
 def test_users_cannot_delete_another_users_documents(alice, bob):
     alice("post", name="plan.txt", file=b64(b"alice plan"))
-    assert bob("delete", key="docs/u1/plan.txt")["deleted_chunks"] == 0
-    assert [d["key"] for d in alice("get")["documents"]] == ["docs/u1/plan.txt"]
+    assert not bob("delete", key="docs/u1/plan.txt")["ok"]
+    assert [d["key"] for d in alice("get")["documents"]] == ["docs/u1/plan.txt"] and "docs/u1/plan.txt" in alice.files
     assert alice("delete", key="docs/u1/plan.txt")["deleted_chunks"] == 1 and alice("get")["documents"] == []
+
+
+def test_delete_removes_the_file_too(alice):
+    alice("post", name="plan.txt", file=b64(b"alice plan"))
+    assert alice("delete", key="docs/u1/plan.txt")["ok"]
+    assert "docs/u1/plan.txt" not in alice.files
+    result = alice("get", key="docs/u1/plan.txt")
+    assert not result["ok"] and "alice plan" not in str(result)
+
+
+@pytest.mark.parametrize("key", ["private/payroll.txt", "docs/u2/b.txt", "docs/u1/../../private/payroll.txt"])
+def test_delete_never_touches_files_outside_the_users_folder(alice, key):
+    assert not alice("delete", key=key)["ok"]
+    assert {"private/payroll.txt", "docs/u2/b.txt"} <= set(alice.files)
 
 
 @pytest.mark.parametrize("method", ["get", "post"])
@@ -181,6 +196,16 @@ def test_parts_are_kept_per_user(alice, bob):
     assert "uploads/u1/0123456789abcdef/0" in alice.files
     result = bob("post", name="big.txt", upload="0123456789abcdef", part=1, parts=2, file=b64(b"bob"))
     assert not result["ok"] and "missing" in result["error"] and "docs/u2/big.txt" not in bob.files
+
+
+def test_abandoned_parts_are_deleted_when_an_upload_starts(alice):
+    alice("post", name="big.txt", upload="aaaaaaaaaaaaaaaa", part=0, parts=2, file=b64(b"left behind"))
+    alice("post", name="big.txt", upload="bbbbbbbbbbbbbbbb", part=0, parts=2, file=b64(b"recent"))
+    alice.ctx.S3_CLIENT.age("uploads/u1/aaaaaaaaaaaaaaaa/0", 7 * 3600)
+    alice.ctx.S3_CLIENT.age("docs/u1/a.txt", 30 * 24 * 3600)
+    alice("post", name="new.txt", upload="cccccccccccccccc", part=0, parts=2, file=b64(b"new"))
+    assert "uploads/u1/aaaaaaaaaaaaaaaa/0" not in alice.files
+    assert {"uploads/u1/bbbbbbbbbbbbbbbb/0", "uploads/u1/cccccccccccccccc/0", "docs/u1/a.txt"} <= set(alice.files)
 
 
 def test_missing_part_and_bad_ids(alice):

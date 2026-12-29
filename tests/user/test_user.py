@@ -64,12 +64,51 @@ def test_wrong_password_or_user_gets_the_same_answer(ctx, name, password):
     assert status == 401 and body == {"ok": False, "error": "Wrong username or password"}
 
 
-def test_too_many_failures_lock_the_username(ctx):
+def login_from(ctx, address, username, password):
+    out = user.main({"__ow_method": "POST", "__ow_headers": {"X-Forwarded-For": f"{address}, 10.42.0.5"},
+                     "action": "login", "username": username, "password": password}, ctx)
+    return out["body"], out.get("statusCode", 200)
+
+
+@pytest.fixture
+def no_sleep(monkeypatch):
+    slept = []
+    monkeypatch.setattr(user.time, "sleep", slept.append)
+    return slept
+
+
+def test_a_caller_guessing_one_password_is_stopped(ctx, no_sleep):
     call(ctx, action="register", username="alice", password="password-1")
     for _ in range(user.MAX_FAILURES):
-        call(ctx, action="login", username="alice", password="guess")
-    body, status = call(ctx, action="login", username="alice", password="password-1")
-    assert status == 429 and not body["ok"]
+        login_from(ctx, "203.0.113.9", "alice", "guess")
+    assert login_from(ctx, "203.0.113.9", "alice", "password-1")[1] == 429
+
+
+def test_an_attacker_cannot_lock_the_real_user_out(ctx, no_sleep):
+    call(ctx, action="register", username="alice", password="password-1")
+    # from many addresses, as an attacker could (or by faking X-Forwarded-For)
+    for i in range(3 * user.MAX_FAILURES):
+        login_from(ctx, f"203.0.113.{i}", "alice", "guess")
+    body, status = login_from(ctx, "198.51.100.7", "alice", "password-1")
+    assert status == 200 and body["ok"]
+    assert no_sleep and max(no_sleep) <= user.MAX_DELAY  # slowed down, never locked
+
+
+def test_one_caller_trying_many_usernames_is_stopped(ctx, no_sleep):
+    for i in range(user.MAX_CALLER_FAILURES):
+        login_from(ctx, "203.0.113.9", f"user{i:03d}", "guess")
+    call(ctx, action="register", username="carol", password="password-3")
+    assert login_from(ctx, "203.0.113.9", "carol", "password-3")[1] == 429
+    assert login_from(ctx, "198.51.100.7", "carol", "password-3")[1] == 200
+
+
+def test_a_good_sign_in_clears_the_callers_failures(ctx, no_sleep):
+    call(ctx, action="register", username="alice", password="password-1")
+    for _ in range(user.MAX_FAILURES - 1):
+        login_from(ctx, "203.0.113.9", "alice", "guess")
+    assert login_from(ctx, "203.0.113.9", "alice", "password-1")[1] == 200
+    assert login_from(ctx, "203.0.113.9", "alice", "guess")[1] == 401
+    assert login_from(ctx, "203.0.113.9", "alice", "password-1")[1] == 200
 
 
 def test_session_lives_in_redis_with_a_ttl(ctx):
