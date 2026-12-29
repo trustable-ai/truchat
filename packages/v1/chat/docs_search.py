@@ -1,19 +1,23 @@
-"""Retrieve document excerpts imported by v1/docs (Milvus BM25 full-text search)."""
+"""Retrieve the signed-in user's document excerpts imported by v1/docs (Milvus BM25 full-text search)."""
 
 COLLECTION = "truchat_docs"
 TOP_K = 4
 MAX_CONTEXT_CHARS = 10000
 
 
-def search(milvus, query, limit=TOP_K):
-    """Return the best matching chunks, or [] when there is nothing to search."""
-    if milvus is None or not query.strip():
+def quote(value):
+    return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def search(milvus, owner, query, limit=TOP_K):
+    """Return the best matching chunks of the owner's documents, or [] when there is nothing to search."""
+    if milvus is None or not owner or not query.strip():
         return []
     try:
         if not milvus.has_collection(COLLECTION):
             return []
         milvus.load_collection(COLLECTION)
-        hits = milvus.search(COLLECTION, data=[query], anns_field="sparse", limit=limit,
+        hits = milvus.search(COLLECTION, data=[query], anns_field="sparse", limit=limit, filter=f"owner == {quote(owner)}",
                              output_fields=["doc", "title", "text"], search_params={"metric_type": "BM25"})
     except Exception as e:
         print("document search failed:", e)

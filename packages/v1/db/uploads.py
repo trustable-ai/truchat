@@ -10,8 +10,11 @@ PREFIX = "uploads/"
 MAX_PARTS = 100
 
 
-def receive(ctx, data):
-    """Return (content, None) when the file is complete, or (None, reply) while parts are missing."""
+def receive(ctx, data, owner=""):
+    """Return (content, None) when the file is complete, or (None, reply) while parts are missing.
+
+    Parts are kept under the owner's own folder, so one user cannot add parts to another user's upload.
+    """
     chunk = base64.b64decode(str(data.get("file") or ""), validate=True)
     if not data.get("upload"):
         return chunk, None
@@ -21,7 +24,7 @@ def receive(ctx, data):
         raise ValueError("upload must be a random id of 16 to 64 letters and digits")
     if not 1 <= parts <= MAX_PARTS or not 0 <= part < parts:
         raise ValueError(f"part must be below parts, and parts at most {MAX_PARTS}")
-    s3, bucket, key = ctx.S3_CLIENT, ctx.S3_DATA, f"{PREFIX}{upload}/"
+    s3, bucket, key = ctx.S3_CLIENT, ctx.S3_DATA, f"{PREFIX}{owner + '/' if owner else ''}{upload}/"
     if part < parts - 1:
         s3.put_object(Bucket=bucket, Key=f"{key}{part}", Body=chunk)
         return None, {"ok": True, "received": part + 1, "parts": parts}
