@@ -51,6 +51,7 @@ ALLOWED = ["192.168.1.20", "172.16.5.4", "172.31.255.1", "10.0.0.5", "10.41.255.
            "10.112.0.1", "203.0.113.5", "db.example.com", "office-db.acme.lan", "erp.company.it", "DB.Example.com."]
 
 BLOCKED = [
+    "10.244.1.5",  # default pod range of kubeadm/flannel clusters
     # Kubernetes / k3s services and pods
     "10.96.0.12", "10.96.0.1", "10.111.255.255", "10.100.3.4", "10.43.0.10", "10.43.200.1", "10.42.0.111",
     # cluster names

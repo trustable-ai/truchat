@@ -47,7 +47,7 @@ CONNECT_FAILED = "Could not connect to the database: check host, port and creden
 SQLITE_FAILED = "Could not open the SQLite file"
 
 # Kubernetes / k3s pods and services: the cluster's own databases live there. Office networks stay allowed.
-BLOCKED_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("10.42.0.0/16", "10.43.0.0/16", "10.96.0.0/12", "0.0.0.0/8"))
+BLOCKED_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("10.42.0.0/16", "10.43.0.0/16", "10.96.0.0/12", "10.244.0.0/16", "0.0.0.0/8"))
 BLOCKED_SUFFIXES = (".nuvolaris", ".openserverless", ".cluster.local", ".svc", ".local", ".internal", ".localhost")
 CLUSTER_NAMESPACES = ("openserverless", "nuvolaris", "kube-system", "default")
 
