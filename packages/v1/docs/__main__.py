@@ -69,11 +69,21 @@ def init_s3(args, ctx):
   ctx.S3_PUBLIC = args.get("S3_PUBLIC", os.getenv("OPSDEV_S3"))
 builder.append(init_s3)
 
+#--param REDIS_URL "$REDIS_URL"
+#--param REDIS_PREFIX "$REDIS_PREFIX"
+import redis
+def init_redis(args, ctx):
+  ctx.REDIS = redis.from_url(args.get("REDIS_URL", os.getenv("REDIS_URL")), decode_responses=True)
+  ctx.REDIS_PREFIX = args.get("REDIS_PREFIX", os.getenv("REDIS_PREFIX"))
+builder.append(init_redis)
+
 def main(args):
   try:
     ctx = types.SimpleNamespace()
     for fn in builder: fn(args, ctx)
-    return { "body": docs.main(args, ctx=ctx) }
+    result = docs.main(args, ctx=ctx)
+    status = result.pop("status", None) if isinstance(result, dict) else None
+    return {"body": result, **({"statusCode": status} if status else {})}
   except Exception as e:
     import traceback
     traceback.print_exc()

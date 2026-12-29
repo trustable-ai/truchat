@@ -1,6 +1,7 @@
 from openai import OpenAI
 import os, socket, time, json, pathlib
 import docs_search, mail_search
+import session
 
 # load the instruction file
 # the file format is:
@@ -29,8 +30,11 @@ class LLM:
         self.api_key = args.get("AI_API_KEY", os.getenv("AI_API_KEY", "missing AI_API_KEY"))
         self.model = args.get("AI_CHAT_MODEL", os.getenv("AI_CHAT_MODEL", "missing AI_CHAT_MODEL"))
         self.rate = 0.01
-        # services: ctx.MILVUS holds the documents imported by v1/docs
+        # services: ctx.MILVUS holds the documents imported by v1/docs (None when Milvus is down)
         self.milvus = getattr(ctx, "MILVUS", None)
+        # documents are searched only for a signed-in user (v1/user), and only that user's documents
+        self.user = session.current_user(ctx, args) if ctx is not None else None
+        self.owner = session.owner_id(self.user) if self.user else ""
         self.sources = []
         # emails are searched only when the request carries a v1/mail session token
         self.mail_token = str(args.get("mail_token") or "")
@@ -86,7 +90,7 @@ class LLM:
 
     def retrieve(self, inp):
         """Add matching document and email excerpts as a system message before the question."""
-        self.sources = docs_search.search(self.milvus, inp) + mail_search.search(self.milvus, self.mail_account, inp)
+        self.sources = docs_search.search(self.milvus, self.owner, inp) + mail_search.search(self.milvus, self.mail_account, inp)
         if self.mail_token and not self.mail_account:
             self.messages.append({"role": "system", "content":
                 "The user's email session has expired. If they ask about their emails, tell them to sign in to the mailbox again."})

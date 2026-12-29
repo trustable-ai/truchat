@@ -1,17 +1,21 @@
 """Document import for truchat: S3 -> Tika -> chunks -> Milvus (BM25 full-text search).
 
-GET                          list imported documents
-GET ?key=docs/a.pdf          full text and metadata of one document
-POST {"key": "docs/a.pdf"}   import a document already stored in S3 under docs/
-POST {"name": "a.pdf", "file": "<base64>"}   upload to S3 under docs/, then import
+Every call needs a signed-in user (v1/user): "Authorization: Bearer <token>" or "token" in the JSON.
+Each user sees only their own documents: they are stored under docs/<owner>/ and indexed with their owner.
+
+GET                          list the user's documents
+GET ?key=docs/<owner>/a.pdf  full text and metadata of one document
+POST {"key": "docs/<owner>/a.pdf"}   import again a document of the user already stored in S3
+POST {"name": "a.pdf", "file": "<base64>"}   upload to S3 under docs/<owner>/, then import
      files over 700 KB are sent in parts, with "upload", "part" and "parts": see uploads.py
-POST {"query": "...", "limit": 5}            search the imported documents
-DELETE {"key": "docs/a.pdf"} remove a document from the index (the S3 object stays)
+POST {"query": "...", "limit": 5}            search the user's documents
+DELETE {"key": "docs/<owner>/a.pdf"} remove a document from the index (the S3 object stays)
 """
 import json
 import mimetypes
 import re
 
+import session
 import uploads
 
 COLLECTION = "truchat_docs"
@@ -49,13 +53,25 @@ def request_method(args):
 
 # ---------- Milvus ----------
 
+def has_owner_field(m):
+    fields = m.describe_collection(COLLECTION).get("fields", [])
+    return any(f.get("name") == "owner" for f in fields)
+
+
 def ensure_collection(m):
-    """Create the documents collection with BM25 full-text search if it is missing."""
+    """Create the documents collection with BM25 full-text search if it is missing.
+
+    A collection from before documents had owners cannot say whose each document is: it is replaced
+    (the files stay in S3, import them again).
+    """
     if m.has_collection(COLLECTION):
-        return False
+        if has_owner_field(m):
+            return False
+        m.drop_collection(COLLECTION)
     from pymilvus import DataType, Function, FunctionType
     schema = m.create_schema(auto_id=True)
     schema.add_field("id", DataType.INT64, is_primary=True)
+    schema.add_field("owner", DataType.VARCHAR, max_length=64)
     schema.add_field("doc", DataType.VARCHAR, max_length=1024)
     schema.add_field("title", DataType.VARCHAR, max_length=1024)
     schema.add_field("chunk", DataType.INT64)
@@ -73,24 +89,28 @@ def quote(value):
     return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def delete_doc(m, key):
-    res = m.delete(COLLECTION, filter=f"doc == {quote(key)}")
+def owned(owner, extra=""):
+    return f"owner == {quote(owner)}" + (f" and {extra}" if extra else "")
+
+
+def delete_doc(m, owner, key):
+    res = m.delete(COLLECTION, filter=owned(owner, f"doc == {quote(key)}"))
     return res.get("delete_count", 0) if isinstance(res, dict) else 0
 
 
-def list_docs(m):
+def list_docs(m, owner):
     m.load_collection(COLLECTION)
-    rows = m.query(COLLECTION, filter="chunk == 0", output_fields=["doc", "title"], limit=16384)
+    rows = m.query(COLLECTION, filter=owned(owner, "chunk == 0"), output_fields=["doc", "title"], limit=16384)
     counts = {}
-    for r in m.query(COLLECTION, filter="chunk >= 0", output_fields=["doc"], limit=16384):
+    for r in m.query(COLLECTION, filter=owned(owner, "chunk >= 0"), output_fields=["doc"], limit=16384):
         counts[r["doc"]] = counts.get(r["doc"], 0) + 1
     return sorted(({"key": r["doc"], "title": r["title"], "chunks": counts.get(r["doc"], 0)} for r in rows),
                   key=lambda d: d["key"])
 
 
-def search(m, query, limit=5):
+def search(m, owner, query, limit=5):
     m.load_collection(COLLECTION)
-    hits = m.search(COLLECTION, data=[query], anns_field="sparse", limit=limit,
+    hits = m.search(COLLECTION, data=[query], anns_field="sparse", limit=limit, filter=owned(owner),
                     output_fields=["doc", "title", "chunk", "text"], search_params={"metric_type": "BM25"})
     return [{"key": h["entity"]["doc"], "title": h["entity"]["title"], "chunk": h["entity"]["chunk"],
              "score": round(h["distance"], 3), "text": h["entity"]["text"]} for h in hits[0]]
@@ -136,8 +156,13 @@ def pick_title(meta, key):
             value = value[0] if value else ""
         value = str(value or "").strip()
         if value.lower() not in PLACEHOLDER_TITLES:
-            return value[:1000]
-    return filename[:1000]
+            return clip(value)
+    return clip(filename)
+
+
+def clip(text, size=1000):
+    """Milvus counts VARCHAR length in bytes, not characters: "è" is 2 bytes."""
+    return text.encode("utf-8", "replace")[:size].decode("utf-8", "ignore")
 
 
 def load_doc(ctx, key):
@@ -162,7 +187,15 @@ def document_text(ctx, key):
             "chars": len(text), "truncated": len(text) > MAX_TEXT, "text": text[:MAX_TEXT]}
 
 
-def import_doc(ctx, key):
+def old_chunks(m, owner, key):
+    m.load_collection(COLLECTION)
+    return [r["id"] for r in m.query(COLLECTION, filter=owned(owner, f"doc == {quote(key)}"), output_fields=["id"],
+                                     limit=16384)]
+
+
+def import_doc(ctx, owner, key):
+    """Index a document. The new chunks are added before the old ones are removed:
+    if the insert fails, the previous version stays searchable."""
     _, _, ctype, text, meta = load_doc(ctx, key)
     if not text:
         return {"ok": False, "key": key, "error": "no text found in the document"}
@@ -170,17 +203,25 @@ def import_doc(ctx, key):
     chunks = chunk_text(text)
     m = ctx.MILVUS
     ensure_collection(m)
-    removed = delete_doc(m, key)
-    m.insert(COLLECTION, [{"doc": key, "title": title, "chunk": i, "text": c} for i, c in enumerate(chunks)])
+    previous = old_chunks(m, owner, key)
+    m.insert(COLLECTION, [{"owner": owner, "doc": key, "title": title, "chunk": i, "text": c} for i, c in enumerate(chunks)])
+    removed = 0
+    if previous:
+        res = m.delete(COLLECTION, ids=previous)
+        removed = res.get("delete_count", len(previous)) if isinstance(res, dict) else len(previous)
     return {"ok": True, "key": key, "title": title, "type": meta.get("Content-Type") or ctype,
             "chars": len(text), "chunks": len(chunks), "replaced_chunks": removed}
 
 
-def document_key(value):
-    """Only objects under docs/ are documents: the rest of the bucket must stay private."""
-    key = str(value or "").strip()
-    if not key.startswith(PREFIX) or key == PREFIX or ".." in key.split("/"):
-        raise ValueError(f"key must be a document under {PREFIX}")
+def user_prefix(owner):
+    return f"{PREFIX}{owner}/"
+
+
+def document_key(value, owner):
+    """Only the user's own objects under docs/<owner>/ are documents: the rest of the bucket stays private."""
+    key, prefix = str(value or "").strip(), user_prefix(owner)
+    if not key.startswith(prefix) or key == prefix or ".." in key.split("/") or "/" in key[len(prefix):]:
+        raise ValueError("key must be one of your documents")
     return key
 
 
@@ -189,45 +230,52 @@ def safe_name(name):
     return re.sub(r"[^A-Za-z0-9._ -]", "_", name)[:200]
 
 
+NOT_SIGNED_IN = {"ok": False, "error": "Not signed in or session expired", "status": 401}
+
+
 def main(args, ctx=None):
     data = request_data(args)
     method = request_method(args)
+    user = session.current_user(ctx, args, data)
+    if not user:
+        return dict(NOT_SIGNED_IN)
+    owner = session.owner_id(user)
     m = ctx.MILVUS
     try:
         if method == "GET":
             if data.get("key"):
-                return document_text(ctx, document_key(data["key"]))
+                return document_text(ctx, document_key(data["key"], owner))
             ensure_collection(m)
-            return {"ok": True, "documents": list_docs(m)}
+            return {"ok": True, "documents": list_docs(m, owner)}
 
         if method == "DELETE":
             key = str(data.get("key", "")).strip()
             if not key:
                 return {"ok": False, "error": "key is required"}
             ensure_collection(m)
-            return {"ok": True, "key": key, "deleted_chunks": delete_doc(m, key)}
+            return {"ok": True, "key": key, "deleted_chunks": delete_doc(m, owner, key)}
 
         if method == "POST":
             if data.get("query"):
                 ensure_collection(m)
                 limit = max(1, min(int(data.get("limit") or 5), 20))
-                return {"ok": True, "results": search(m, str(data["query"]), limit)}
+                return {"ok": True, "results": search(m, owner, str(data["query"]), limit)}
             if data.get("file"):
                 name = safe_name(str(data.get("name") or ""))
                 if not name:
                     return {"ok": False, "error": "name is required with file"}
-                content, reply = uploads.receive(ctx, data)
+                content, reply = uploads.receive(ctx, data, owner)
                 if reply:
                     return reply
-                key = PREFIX + name
+                key = user_prefix(owner) + name
                 extra = {}
                 ctype = mimetypes.guess_type(name)[0]
                 if ctype:
                     extra["ContentType"] = ctype
                 ctx.S3_CLIENT.put_object(Bucket=ctx.S3_DATA, Key=key, Body=content, **extra)
-                return import_doc(ctx, key)
+                return import_doc(ctx, owner, key)
             if data.get("key"):
-                return import_doc(ctx, document_key(data["key"]))
+                return import_doc(ctx, owner, document_key(data["key"], owner))
             return {"ok": False, "error": "send key, file+name, or query"}
 
         return {"ok": False, "error": f"method {method} not supported"}
