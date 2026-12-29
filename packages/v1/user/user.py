@@ -2,7 +2,9 @@
 
 POST {"action": "register", "username", "password"}  create an account and sign in
 POST {"action": "login", "username", "password"}     sign in
-POST {"action": "logout"}                            sign out (the token is deleted)
+POST {"action": "logout"}                            sign out: the token is deleted, and so are the user's
+                                                     mailbox and database sessions (mail-session:<owner>,
+                                                     db-session:<owner>)
 GET                                                  the signed-in user
 
 Sign-in returns {"ok": true, "token", "user": {"id", "username"}, "expires_in"}.
@@ -112,6 +114,14 @@ def login(ctx, data):
     return signed_in(ctx, {"id": row[0], "username": username})
 
 
+def end_services(ctx, user):
+    """Sign-out also closes the user's mailbox (v1/mail) and database (v1/db) sessions."""
+    if not user:
+        return
+    owner = session.owner_id(user)
+    ctx.REDIS.delete(session.redis_key(ctx, f"mail-session:{owner}"), session.redis_key(ctx, f"db-session:{owner}"))
+
+
 def main(args, ctx=None):
     data = request_data(args)
     method = (args.get("__ow_method") or "GET").upper()
@@ -122,6 +132,7 @@ def main(args, ctx=None):
         if method == "POST" and action == "login":
             return {"body": login(ctx, data)}
         if method == "POST" and action == "logout":
+            end_services(ctx, session.current_user(ctx, args, data))
             session.end(ctx, args, data)
             return {"body": {"ok": True}}
         if method == "GET":

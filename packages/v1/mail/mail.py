@@ -1,14 +1,18 @@
 """Email import for truchat: IMAP -> text and attachments (Tika) -> Milvus (BM25 full-text search).
 
-Every call except login needs the session token, as "Authorization: Bearer <token>" or as "token" in the JSON.
+Every call needs a signed-in truchat user (v1/user): "Authorization: Bearer <token>" or "token" in the JSON.
+Without one every call answers 401. There is no separate mail token: the mailbox session belongs to the user,
+in Redis under mail-session:<owner>, and v1/user sign-out ends it too.
 
-POST {"action": "login", "host", "username", "password"}   open a session, returns {"token"}
+POST {"action": "login", "host", "username", "password"}   connect the user's mailbox (replaces the previous one)
 POST {"action": "sync", "mailbox": "INBOX", "limit": 10, "days": 30}   import the next batch of new emails
-POST {"action": "search", "query": "...", "limit": 5}      search the imported emails
-POST {"action": "logout"}                                  close the session
-GET                                                        list the imported emails
-DELETE                                                     forget every imported email of this account
+POST {"action": "search", "query": "...", "limit": 5}      search the user's imported emails
+POST {"action": "logout"}                                  disconnect the mailbox (the imported emails stay)
+GET                                                        list the user's imported emails
+DELETE                                                     forget every imported email of this user and mailbox
 
+Imported emails are private: their account id is a digest of the owner and the mailbox, so two users signed in
+to the same mailbox each get their own copy and never see each other's.
 The mailbox is only read: it is opened read-only and emails are never marked as seen.
 """
 import datetime
@@ -19,10 +23,11 @@ import hashlib
 import imaplib
 import json
 import re
-import secrets
 import ssl
 import time
 import traceback
+
+import session
 
 COLLECTION = "truchat_mail"
 SESSION_TTL = 8 * 3600
@@ -57,21 +62,17 @@ def request_data(args):
     return merged
 
 
-def request_token(args, data):
-    headers = args.get("__ow_headers") or {}
-    auth = next((str(v) for k, v in headers.items() if k.lower() == "authorization"), "")
-    if auth.lower().startswith("bearer "):
-        return auth[7:].strip()
-    return str(data.get("token") or "").strip()
+def mail_session_key(ctx, owner):
+    """One mailbox session per signed-in user (v1/user deletes it at sign-out)."""
+    return session.redis_key(ctx, f"mail-session:{owner}")
 
 
-def session_key(ctx, token):
-    return f"{ctx.REDIS_PREFIX or ''}session:{token}"
+def account_id(owner, host, username):
+    """Emails of every user and mailbox share one collection: this id keeps them apart.
 
-
-def account_id(host, username):
-    """Emails of every account share one collection: this id keeps them apart."""
-    return hashlib.sha256(f"{username.strip().lower()}@{host}".encode()).hexdigest()[:32]
+    It includes the owner, so two users signed in to the same mailbox never share their imported emails.
+    """
+    return hashlib.sha256(f"{owner}\n{username.strip().lower()}@{host}".encode()).hexdigest()[:32]
 
 
 def normalize_host(value):
@@ -85,29 +86,28 @@ def normalize_host(value):
     return host
 
 
-def load_session(ctx, token):
-    raw = ctx.REDIS.get(session_key(ctx, token)) if token else None
+def load_session(ctx, owner):
+    raw = ctx.REDIS.get(mail_session_key(ctx, owner))
     if not raw:
-        raise UserError("Not signed in or session expired")
+        raise UserError("Not signed in to the mailbox or mailbox session expired")
     record = json.loads(raw)
     if not record.get("account"):
         # sessions opened by another login action have no account id yet
         record["host"] = normalize_host(record["host"])
-        record["account"] = account_id(record["host"], record["username"])
-        ctx.REDIS.set(session_key(ctx, token), json.dumps(record), keepttl=True)
+        record["account"] = account_id(owner, record["host"], record["username"])
+        ctx.REDIS.set(mail_session_key(ctx, owner), json.dumps(record), keepttl=True)
     return record
 
 
-def login(ctx, data):
+def login(ctx, owner, data):
     username, password = str(data.get("username") or "").strip(), str(data.get("password") or "")
     if not (data.get("host") and username and password):
         raise UserError("Host, username and password are required")
     host = normalize_host(data["host"])
-    record = {"host": host, "username": username, "password": password, "account": account_id(host, username)}
+    record = {"host": host, "username": username, "password": password, "account": account_id(owner, host, username)}
     close(connect(record))
-    token = secrets.token_urlsafe(32)
-    ctx.REDIS.set(session_key(ctx, token), json.dumps(record), ex=SESSION_TTL)
-    return {"ok": True, "token": token, "username": username, "expires_in": SESSION_TTL}
+    ctx.REDIS.set(mail_session_key(ctx, owner), json.dumps(record), ex=SESSION_TTL)
+    return {"ok": True, "username": username, "expires_in": SESSION_TTL}
 
 
 # ---------- IMAP ----------
@@ -398,18 +398,23 @@ def forget(ctx, record):
     return {"ok": True}
 
 
+NOT_SIGNED_IN = {"ok": False, "error": "Not signed in or session expired", "status": 401}
+
+
 def handle(args, ctx):
     data = request_data(args)
+    user = session.current_user(ctx, args, data)
+    if not user:
+        return dict(NOT_SIGNED_IN)
+    owner = session.owner_id(user)
     method = (args.get("__ow_method") or "GET").upper()
     action = str(data.get("action") or "")
     if method == "POST" and action == "login":
-        return login(ctx, data)
-    token = request_token(args, data)
+        return login(ctx, owner, data)
     if method == "POST" and action == "logout":
-        if token:
-            ctx.REDIS.delete(session_key(ctx, token))
+        ctx.REDIS.delete(mail_session_key(ctx, owner))
         return {"ok": True}
-    record = load_session(ctx, token)
+    record = load_session(ctx, owner)
     if method == "GET":
         ensure_collection(ctx.MILVUS)
         return {"ok": True, "username": record["username"], "emails": list_mail(ctx.MILVUS, record["account"])}
