@@ -147,3 +147,22 @@ def test_browser_cannot_choose_the_user(ctx):
     token = call(ctx, action="register", username="bob", password="password-2")[0]["token"]
     body, _ = call(ctx, "GET", token=token, id=1, username="alice")
     assert body["user"] == {"id": 2, "username": "bob"}
+
+
+def test_logout_ends_the_mailbox_and_database_sessions(ctx):
+    alice = call(ctx, action="register", username="alice", password="password-1")[0]["token"]
+    bob = call(ctx, action="register", username="bob", password="password-2")[0]["token"]
+    for name in ("mail-session:u1", "db-session:u1", "mail-session:u2", "db-session:u2"):
+        ctx.REDIS.set(f"truchat:{name}", "{}", ex=3600)
+    assert call(ctx, action="logout", token=alice)[0]["ok"]
+    assert ctx.REDIS.get("truchat:mail-session:u1") is None and ctx.REDIS.get("truchat:db-session:u1") is None
+    # only the user who signs out
+    assert ctx.REDIS.get("truchat:mail-session:u2") == "{}" and ctx.REDIS.get("truchat:db-session:u2") == "{}"
+    assert call(ctx, "GET", token=bob)[0]["ok"]
+
+
+@pytest.mark.parametrize("token", [None, "made-up-token"])
+def test_logout_of_an_unknown_session_still_works(ctx, token):
+    ctx.REDIS.set("truchat:mail-session:u1", "{}")
+    assert call(ctx, action="logout", token=token)[0] == {"ok": True}
+    assert ctx.REDIS.get("truchat:mail-session:u1") == "{}"
