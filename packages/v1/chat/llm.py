@@ -1,5 +1,7 @@
 from openai import OpenAI
 import os, socket, time, json, pathlib
+import docs_search
+import session
 
 # load the instruction file
 # the file format is:
@@ -22,12 +24,18 @@ def loader(file):
     return res
 
 class LLM:
-    def __init__(self, args):
+    def __init__(self, args, ctx=None):
         # params
         self.base_url  = args.get("AI_BASE_URL", os.getenv("AI_BASE_URL", "missing AI_BASE_URL"))
         self.api_key = args.get("AI_API_KEY", os.getenv("AI_API_KEY", "missing AI_API_KEY"))
         self.model = args.get("AI_CHAT_MODEL", os.getenv("AI_CHAT_MODEL", "missing AI_CHAT_MODEL"))
         self.rate = 0.01
+        # services: ctx.MILVUS holds the documents imported by v1/docs (None when Milvus is down)
+        self.milvus = getattr(ctx, "MILVUS", None)
+        # documents are searched only for a signed-in user (v1/user), and only that user's documents
+        self.user = session.current_user(ctx, args) if ctx is not None else None
+        self.owner = session.owner_id(self.user) if self.user else ""
+        self.sources = []
         # urls
         self.ai = OpenAI(base_url=self.base_url, api_key=self.api_key)
 
@@ -35,7 +43,7 @@ class LLM:
         print(self.model)
         print(self.instruct)
 
-        self.messages = self.instruct
+        self.messages = list(self.instruct)
         self.context = []
         if "messages" in args:
             self.context = args.get("messages", [])
@@ -71,9 +79,17 @@ class LLM:
             sock.close()
         return out
 
+    def retrieve(self, inp):
+        """Add matching document excerpts as a system message before the question."""
+        self.sources = docs_search.search(self.milvus, self.owner, inp)
+        msg = docs_search.context_message(self.sources)
+        if msg:
+            self.messages.append({"role": "system", "content": msg})
+
     def _ask(self, inp):
+        self.retrieve(inp)
         self.messages.append({"role": "user", "content": inp})
-        print("context: {len(self.context)}\ninstruct: {len(self.instruct)}\nnmessages: {len(self.messages)}")
+        print(f"context: {len(self.context)}\ninstruct: {len(self.instruct)}\nmessages: {len(self.messages)}\nsources: {len(self.sources)}")
         stream = self.ai.chat.completions.create(
             model=self.model,
             messages=self.messages,
