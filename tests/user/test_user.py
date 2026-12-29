@@ -64,12 +64,6 @@ def test_wrong_password_or_user_gets_the_same_answer(ctx, name, password):
     assert status == 401 and body == {"ok": False, "error": "Wrong username or password"}
 
 
-def login_from(ctx, address, username, password):
-    out = user.main({"__ow_method": "POST", "__ow_headers": {"X-Forwarded-For": f"{address}, 10.42.0.5"},
-                     "action": "login", "username": username, "password": password}, ctx)
-    return out["body"], out.get("statusCode", 200)
-
-
 @pytest.fixture
 def no_sleep(monkeypatch):
     slept = []
@@ -77,38 +71,44 @@ def no_sleep(monkeypatch):
     return slept
 
 
-def test_a_caller_guessing_one_password_is_stopped(ctx, no_sleep):
-    call(ctx, action="register", username="alice", password="password-1")
-    for _ in range(user.MAX_FAILURES):
-        login_from(ctx, "203.0.113.9", "alice", "guess")
-    assert login_from(ctx, "203.0.113.9", "alice", "password-1")[1] == 429
+def login_from(ctx, address, username, password):
+    """Behind the platform proxy every caller has the same address: it must not matter."""
+    out = user.main({"__ow_method": "POST", "__ow_headers": {"X-Forwarded-For": address},
+                     "action": "login", "username": username, "password": password}, ctx)
+    return out["body"], out.get("statusCode", 200)
 
 
 def test_an_attacker_cannot_lock_the_real_user_out(ctx, no_sleep):
     call(ctx, action="register", username="alice", password="password-1")
-    # from many addresses, as an attacker could (or by faking X-Forwarded-For)
-    for i in range(3 * user.MAX_FAILURES):
-        login_from(ctx, f"203.0.113.{i}", "alice", "guess")
-    body, status = login_from(ctx, "198.51.100.7", "alice", "password-1")
+    for _ in range(5 * user.MAX_FAILURES):
+        assert login_from(ctx, "10.42.0.98", "alice", "guess")[1] == 401
+    body, status = login_from(ctx, "10.42.0.98", "alice", "password-1")
     assert status == 200 and body["ok"]
-    assert no_sleep and max(no_sleep) <= user.MAX_DELAY  # slowed down, never locked
 
 
-def test_one_caller_trying_many_usernames_is_stopped(ctx, no_sleep):
-    for i in range(user.MAX_CALLER_FAILURES):
-        login_from(ctx, "203.0.113.9", f"user{i:03d}", "guess")
-    call(ctx, action="register", username="carol", password="password-3")
-    assert login_from(ctx, "203.0.113.9", "carol", "password-3")[1] == 429
-    assert login_from(ctx, "198.51.100.7", "carol", "password-3")[1] == 200
-
-
-def test_a_good_sign_in_clears_the_callers_failures(ctx, no_sleep):
+def test_guessing_is_slowed_down_after_ten_failures(ctx, no_sleep):
     call(ctx, action="register", username="alice", password="password-1")
-    for _ in range(user.MAX_FAILURES - 1):
-        login_from(ctx, "203.0.113.9", "alice", "guess")
-    assert login_from(ctx, "203.0.113.9", "alice", "password-1")[1] == 200
-    assert login_from(ctx, "203.0.113.9", "alice", "guess")[1] == 401
-    assert login_from(ctx, "203.0.113.9", "alice", "password-1")[1] == 200
+    for _ in range(user.MAX_FAILURES):
+        login_from(ctx, "10.42.0.98", "alice", "guess")
+    assert no_sleep == []
+    for _ in range(20):
+        login_from(ctx, "10.42.0.98", "alice", "guess")
+    assert no_sleep[0] == 0.25 and no_sleep == sorted(no_sleep) and max(no_sleep) == user.MAX_DELAY
+
+
+def test_failures_on_one_username_do_not_slow_another(ctx, no_sleep):
+    call(ctx, action="register", username="bob", password="password-2")
+    for _ in range(3 * user.MAX_FAILURES):
+        login_from(ctx, "10.42.0.98", "alice", "guess")
+    no_sleep.clear()
+    assert login_from(ctx, "10.42.0.98", "bob", "password-2")[1] == 200 and no_sleep == []
+
+
+def test_failures_are_forgotten_after_the_window(ctx, no_sleep):
+    call(ctx, action="register", username="alice", password="password-1")
+    for _ in range(user.MAX_FAILURES):
+        login_from(ctx, "10.42.0.98", "alice", "guess")
+    assert ctx.REDIS.ttl["truchat:login-failures:alice"] == user.FAILURE_WINDOW
 
 
 def test_session_lives_in_redis_with_a_ttl(ctx):
