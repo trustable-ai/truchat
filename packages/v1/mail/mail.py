@@ -5,7 +5,7 @@ Without one every call answers 401. There is no separate mail token: the mailbox
 in Redis under mail-session:<owner>, and v1/user sign-out ends it too.
 
 POST {"action": "login", "host", "username", "password"}   connect the user's mailbox (replaces the previous one)
-POST {"action": "sync", "mailbox": "INBOX", "limit": 10, "days": 30}   import the next batch of new emails
+POST {"action": "sync", "mailbox": "INBOX", "limit": 10, "days": 30}   import the next batch of emails
 POST {"action": "search", "query": "...", "limit": 5}      search the user's imported emails
 POST {"action": "logout"}                                  disconnect the mailbox (the imported emails stay)
 GET                                                        list the user's imported emails
@@ -14,6 +14,27 @@ DELETE                                                     forget every imported
 Imported emails are private: their account id is a digest of the owner and the mailbox, so two users signed in
 to the same mailbox each get their own copy and never see each other's.
 The mailbox is only read: it is opened read-only and emails are never marked as seen.
+
+Sync reads at most "limit" emails per call, in this order:
+1. emails whose attachments could not be read before (Tika error or no time left): they were indexed without
+   those attachments, so they are searchable, and they are read again, at most limit/2 (at least 1) per call.
+   An email leaves the list when its attachments are read, or after MAX_RETRIES more tries (then it is in
+   "problems"). The list keeps at most MAX_PENDING emails per mailbox.
+2. new emails (uid above the last imported one), oldest first.
+3. older emails: when "days" asks for more than was imported before (first 30, then 365), the emails between
+   the new start date and the old one, newest first. The window is kept until it is done, so repeated calls
+   finish it; a request for even more days starts a new window after it.
+Call it again while "remaining" is not 0.
+
+The sync reply: {"ok", "mailbox", "imported": [{"uid", "subject", "attachments"}], "retried": [same, emails
+read again for their attachments], "remaining": new and older emails still to import, "pending_attachments":
+emails whose attachments will be read again, "backfill": older emails still to import, "since": oldest
+date (YYYY-MM-DD) fully imported, "problems": [{"uid", "error"}], "seconds"}.
+
+Sync state, in the Redis hash mail-sync:<account>, one JSON value per mailbox: {"validity": UIDVALIDITY,
+"last_uid", "since": oldest date covered, "backfill": {"since", "before", "below"} while older emails are
+being imported (below: the next uid must be smaller), "retry": {uid: failed reads}}. A new UIDVALIDITY
+clears it.
 """
 import datetime
 import email
@@ -38,6 +59,8 @@ MAX_BATCH = 20
 MAX_MESSAGE = 20 * 1024 * 1024
 MAX_ATTACHMENTS = 10
 MAX_CHUNKS = 200
+MAX_PENDING = 200  # emails per mailbox whose attachments are read again
+MAX_RETRIES = 3
 CHUNK, OVERLAP = 1000, 150
 SKIP_TYPES = ("image/", "audio/", "video/", "application/pgp-signature", "application/pkcs7-signature")
 MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
@@ -153,17 +176,36 @@ def open_mailbox(conn, mailbox):
     return validity[0].decode() if validity and validity[0] else "0"
 
 
+def imap_date(day):
+    return f"{day.day:02d}-{MONTHS[day.month - 1]}-{day.year}"
+
+
+def first_day(days):
+    return datetime.date.today() - datetime.timedelta(days=days)
+
+
+def search_uids(conn, *criteria):
+    status, found = conn.uid("SEARCH", *criteria)
+    if status != "OK":
+        raise UserError("The mail server refused the search")
+    return sorted(map(int, (found[0] or b"").split()))
+
+
 def find_uids(conn, last_uid, days):
     if last_uid:
         criteria = ("UID", f"{last_uid + 1}:*")
     else:
-        day = datetime.date.today() - datetime.timedelta(days=days)
-        criteria = ("SINCE", f"{day.day:02d}-{MONTHS[day.month - 1]}-{day.year}")
-    status, found = conn.uid("SEARCH", *criteria)
-    if status != "OK":
-        raise UserError("The mail server refused the search")
+        criteria = ("SINCE", imap_date(first_day(days)))
     # "n:*" always returns the newest email, even when it is older than n
-    return sorted(u for u in map(int, (found[0] or b"").split()) if u > last_uid)
+    return [u for u in search_uids(conn, *criteria) if u > last_uid]
+
+
+def find_older(conn, since, before):
+    """Uids of the emails received from "since" (included) to "before" (excluded, None: no end)."""
+    criteria = ["SINCE", imap_date(datetime.date.fromisoformat(since))]
+    if before:
+        criteria += ["BEFORE", imap_date(datetime.date.fromisoformat(before))]
+    return search_uids(conn, *criteria)
 
 
 def fetch_sizes(conn, uids):
@@ -230,8 +272,11 @@ def attachment_bytes(part):
 
 
 def attachment_texts(ctx, msg, deadline):
-    """Return ([(name, text)], [problem]). A bad attachment never blocks the email."""
-    texts, problems = [], []
+    """Return ([(name, text)], [problem], pending). A bad attachment never blocks the email.
+
+    pending: an attachment was not read (Tika error or no time left), so reading it again may work.
+    """
+    texts, problems, pending = [], [], False
     for i, part in enumerate(msg.iter_attachments()):
         ctype = part.get_content_type()
         name = part.get_filename() or f"attachment-{i + 1}"
@@ -243,6 +288,7 @@ def attachment_texts(ctx, msg, deadline):
         remaining = deadline - time.monotonic()
         if remaining < 1:
             problems.append(f"{name}: no time left to read it")
+            pending = True
             continue
         try:
             ctx.TIKA.timeout = remaining
@@ -251,7 +297,8 @@ def attachment_texts(ctx, msg, deadline):
                 texts.append((name, text))
         except Exception as e:
             problems.append(f"{name}: {e.__class__.__name__}")
-    return texts, problems
+            pending = True
+    return texts, problems, pending
 
 
 def chunk_text(text, size=CHUNK, overlap=OVERLAP):
@@ -346,48 +393,139 @@ def number(data, name, default, low, high):
 
 
 def sync_key(ctx, account):
-    """One hash per account, mailbox -> last imported uid. The platform does not allow SCAN."""
+    """One hash per account, mailbox -> sync state (module docstring). The platform does not allow SCAN."""
     return f"{ctx.REDIS_PREFIX or ''}mail-sync:{account}"
 
 
+class Budget:
+    """At most "limit" emails per call, and a new one only while a quarter of the time is left."""
+
+    def __init__(self, limit, deadline):
+        self.limit, self.deadline, self.done = limit, deadline, 0
+
+    def ok(self):
+        if self.done >= self.limit:
+            return False
+        return not (self.done and self.deadline - time.monotonic() < TIME_BUDGET / 4)
+
+
+def read_email(ctx, conn, record, mailbox, uid, deadline):
+    """Fetch, read and index one email. None: deleted since the search."""
+    msg = fetch_message(conn, uid)
+    if msg is None:
+        return None
+    attachments, bad, pending = attachment_texts(ctx, msg, deadline)
+    index_message(ctx.MILVUS, record, mailbox, uid, msg, attachments)
+    return {"uid": uid, "subject": header(msg, "subject"), "attachments": [n for n, _ in attachments]}, bad, pending
+
+
 def sync(ctx, record, data):
-    """Import the next batch of new emails, oldest first. Call it again while "remaining" is not 0."""
+    """Import the next batch of emails (see the module docstring). Call it again while "remaining" is not 0."""
     started = time.monotonic()
     deadline = started + TIME_BUDGET
     mailbox = str(data.get("mailbox") or "INBOX").strip()
     limit, days = number(data, "limit", 10, 1, MAX_BATCH), number(data, "days", 30, 1, 3650)
+    since = first_day(days).isoformat()
     m, key = ctx.MILVUS, sync_key(ctx, record["account"])
     ensure_collection(m)
     state = json.loads(ctx.REDIS.hget(key, mailbox) or "{}")
-    imported, problems = [], []
+    imported, retried, problems = [], [], []
+    budget = Budget(limit, deadline)
     conn = connect(record)
     try:
         validity = open_mailbox(conn, mailbox)
-        if state and state["validity"] != validity:
+        if state and state.get("validity") != validity:
             # the server renumbered the mailbox: the stored uids mean nothing now
             m.delete(COLLECTION, filter=f'account == {quote(record["account"])} and mailbox == {quote(mailbox)}')
             state = {}
-        uids = find_uids(conn, state.get("last_uid", 0), days)
-        batch = uids[:limit]
-        sizes = fetch_sizes(conn, batch) if batch else {}
-        done = 0
-        for uid in batch:
-            if done and deadline - time.monotonic() < TIME_BUDGET / 4:
+        state["validity"] = validity
+        retry = state.setdefault("retry", {})  # str(uid) -> failed reads of its attachments
+
+        def save():
+            ctx.REDIS.hset(key, mailbox, json.dumps(state))
+
+        def read(uid, into):
+            got = read_email(ctx, conn, record, mailbox, uid, deadline)
+            budget.done += 1
+            if got is None:
+                retry.pop(str(uid), None)
+                return None
+            item, bad, pending = got
+            into.append(item)
+            problems.extend({"uid": uid, "error": p} for p in bad)
+            if not pending:
+                retry.pop(str(uid), None)
+            return pending
+
+        def import_batch(uids):
+            """Import uids in this order while the budget allows; yield each uid once it is done."""
+            batch = uids[:max(0, limit - budget.done)]
+            sizes = fetch_sizes(conn, batch) if batch else {}
+            for uid in batch:
+                if not budget.ok():
+                    return
+                if sizes.get(uid, 0) > MAX_MESSAGE:
+                    budget.done += 1
+                    problems.append({"uid": uid, "error": "email too large, skipped"})
+                elif read(uid, imported) and str(uid) not in retry:
+                    if len(retry) < MAX_PENDING:
+                        retry[str(uid)] = 1
+                    else:
+                        problems.append({"uid": uid, "error": "too many emails with unread attachments, "
+                                                              "this one will not be read again"})
+                yield uid
+
+        # 1. emails whose attachments failed before: at most half of the batch, so new emails still come in
+        for uid in sorted(map(int, retry))[:max(1, limit // 2)]:
+            if not budget.ok():
                 break
-            if sizes.get(uid, 0) > MAX_MESSAGE:
-                problems.append({"uid": uid, "error": "email too large, skipped"})
-            else:
-                msg = fetch_message(conn, uid)
-                if msg is not None:  # None: deleted since the search
-                    attachments, bad = attachment_texts(ctx, msg, deadline)
-                    index_message(m, record, mailbox, uid, msg, attachments)
-                    imported.append({"uid": uid, "subject": header(msg, "subject"), "attachments": [n for n, _ in attachments]})
-                    problems += [{"uid": uid, "error": p} for p in bad]
-            done += 1
-            ctx.REDIS.hset(key, mailbox, json.dumps({"validity": validity, "last_uid": uid}))
+            tries = retry[str(uid)]
+            if read(uid, retried):
+                if tries >= MAX_RETRIES:  # this was the last retry
+                    retry.pop(str(uid))
+                    problems.append({"uid": uid, "error": f"attachments still not read after {MAX_RETRIES} "
+                                                          "retries, giving up"})
+                else:
+                    retry[str(uid)] = tries + 1
+            save()
+
+        # 2. new emails, oldest first
+        last_uid = state.get("last_uid", 0)
+        if not last_uid:  # first import: it covers the whole window asked for
+            state["since"] = since
+            state.pop("backfill", None)
+        uids = find_uids(conn, last_uid, days)
+        new_done = 0
+        for uid in import_batch(uids):
+            state["last_uid"] = uid
+            new_done += 1
+            save()
+
+        # 3. older emails, newest first, when "days" asks for more than was imported
+        covered = state.get("since")  # None: imported before this was stored, the window is unknown
+        if "backfill" not in state and state.get("last_uid") and (covered is None or since < covered):
+            state["backfill"] = {"since": since, "before": covered, "below": state["last_uid"] + 1}
+        backfill_left = 0
+        backfill = state.get("backfill")
+        if backfill:
+            # uids from "below" up were imported as new emails
+            older = sorted((u for u in find_older(conn, backfill["since"], backfill["before"])
+                            if u < backfill["below"]), reverse=True)
+            backfill_done = 0
+            for uid in import_batch(older):
+                backfill["below"] = uid
+                backfill_done += 1
+                save()
+            backfill_left = len(older) - backfill_done
+            if not backfill_left:
+                state["since"] = backfill["since"]
+                del state["backfill"]
+        save()
     finally:
         close(conn)
-    return {"ok": True, "mailbox": mailbox, "imported": imported, "remaining": len(uids) - done,
+    return {"ok": True, "mailbox": mailbox, "imported": imported, "retried": retried,
+            "remaining": len(uids) - new_done + backfill_left, "pending_attachments": len(retry),
+            "backfill": backfill_left, "since": state.get("since"),
             "problems": problems, "seconds": round(time.monotonic() - started, 1)}
 
 

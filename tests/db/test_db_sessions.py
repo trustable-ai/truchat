@@ -214,6 +214,9 @@ def test_sweep_problems_do_not_stop_the_login(ctx, alice, shop):
 
 
 def test_parts_of_a_file_do_not_sweep_every_time(ctx, alice, shop):
+    prefixes, listing = [], ctx.S3_CLIENT.list_objects_v2
+    ctx.S3_CLIENT.list_objects_v2 = lambda **k: prefixes.append(k.get("Prefix")) or listing(**k)
     alice("post", action="login", engine="sqlite", upload="0123456789abcdef", part=0, parts=3, file=shop)
     alice("post", action="login", engine="sqlite", upload="0123456789abcdef", part=1, parts=3, file=shop)
-    assert ctx.S3_CLIENT.listings == 0
+    # the SQLite sweep waits for the whole file; only the first part looks for abandoned uploads
+    assert "databases/" not in prefixes and prefixes == ["uploads/"]
