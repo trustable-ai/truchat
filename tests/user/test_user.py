@@ -9,7 +9,7 @@ import pytest
 ROOT = pathlib.Path(__file__).parents[2]
 sys.path.insert(0, str(ROOT / "tests"))
 sys.path.insert(0, str(ROOT / "packages/v1/user"))
-from fakes import FakeRedis, FakeUsers  # noqa: E402
+from fakes import FakeRedis, FakeS3, FakeUsers  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("user_action", ROOT / "packages/v1/user/user.py")
 user = importlib.util.module_from_spec(spec)
@@ -166,3 +166,29 @@ def test_logout_of_an_unknown_session_still_works(ctx, token):
     ctx.REDIS.set("truchat:mail-session:u1", "{}")
     assert call(ctx, action="logout", token=token)[0] == {"ok": True}
     assert ctx.REDIS.get("truchat:mail-session:u1") == "{}"
+
+
+def test_logout_deletes_the_uploaded_sqlite_file(ctx):
+    ctx.S3_CLIENT, ctx.S3_DATA = FakeS3({"databases/u1/abc.db": b"SQLite", "databases/u2/def.db": b"SQLite"}), "data"
+    token = call(ctx, action="register", username="alice", password="password-1")[0]["token"]
+    ctx.REDIS.set("truchat:db-session:u1", json.dumps({"engine": "sqlite", "key": "databases/u1/abc.db"}))
+    assert call(ctx, action="logout", token=token)[0]["ok"]
+    assert "databases/u1/abc.db" not in ctx.S3_CLIENT.files and "databases/u2/def.db" in ctx.S3_CLIENT.files
+
+
+@pytest.mark.parametrize("key", ["databases/u2/def.db", "docs/u1/a.txt", "databases/u1/../u2/def.db"])
+def test_logout_never_deletes_other_files(ctx, key):
+    ctx.S3_CLIENT, ctx.S3_DATA = FakeS3({"databases/u2/def.db": b"x", "docs/u1/a.txt": b"x", "databases/u1/../u2/def.db": b"x"}), "data"
+    token = call(ctx, action="register", username="alice", password="password-1")[0]["token"]
+    ctx.REDIS.set("truchat:db-session:u1", json.dumps({"engine": "sqlite", "key": key}))
+    assert call(ctx, action="logout", token=token)[0]["ok"] and key in ctx.S3_CLIENT.files
+
+
+def test_logout_works_when_storage_fails(ctx):
+    class Broken(FakeS3):
+        def delete_object(self, **_):
+            raise ConnectionError("S3 is down")
+    ctx.S3_CLIENT, ctx.S3_DATA = Broken(), "data"
+    token = call(ctx, action="register", username="alice", password="password-1")[0]["token"]
+    ctx.REDIS.set("truchat:db-session:u1", json.dumps({"engine": "sqlite", "key": "databases/u1/abc.db"}))
+    assert call(ctx, action="logout", token=token)[0]["ok"] and ctx.REDIS.get("truchat:db-session:u1") is None

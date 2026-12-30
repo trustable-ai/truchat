@@ -1,4 +1,4 @@
-"""In-memory stand-ins for Redis, PostgreSQL (truchat_users only) and Milvus, for unit tests.
+"""In-memory stand-ins for Redis, PostgreSQL (truchat_users, truchat_db_*), Milvus and S3, for unit tests.
 
 They follow the real services where the actions depend on them: Milvus filters ("a == x and b >= 1"),
 VARCHAR limits counted in bytes, Redis expiry, and a unique username in PostgreSQL.
@@ -94,20 +94,32 @@ class _UserCursor:
         return self.row
 
 
-CONDITION = re.compile(r'^(\w+) (==|>=) (".*"|-?\d+)$')
+CONDITION = re.compile(r'^(\w+) (==|>=|like) (".*"|-?\d+)$')
+
+
+def condition(row, part):
+    m = CONDITION.match(part.strip())
+    assert m, f"filter not understood by the fake: {part}"
+    field, op, value = m.groups()
+    value = json.loads(value)
+    if op == "like":
+        pattern = ".*".join(re.escape(p) for p in value.split("%"))
+        return re.fullmatch(pattern, str(row.get(field, "")), re.S) is not None
+    if op == "==":
+        return row.get(field) == value
+    return row.get(field, 0) >= value
 
 
 def matches(row, expr):
+    """Conditions joined by "and"; a condition can be "(a or b or ...)", as Milvus filters allow."""
     if not expr:
         return True
     for part in expr.split(" and "):
-        m = CONDITION.match(part.strip())
-        assert m, f"filter not understood by the fake: {part}"
-        field, op, value = m.groups()
-        value = json.loads(value)
-        if op == "==" and row.get(field) != value:
-            return False
-        if op == ">=" and not row.get(field, 0) >= value:
+        part = part.strip()
+        if part.startswith("(") and part.endswith(")"):
+            if not any(condition(row, p) for p in part[1:-1].split(" or ")):
+                return False
+        elif not condition(row, part):
             return False
     return True
 
@@ -154,9 +166,12 @@ class FakeMilvus:
             for field, size in self.limits.items():
                 if len(str(row.get(field, "")).encode()) > size:
                     raise RuntimeError(f"length of varchar field {field} exceeds max length")
+        ids = []
         for row in rows:
             self.rows[self.next_id] = {"id": self.next_id, **row}
+            ids.append(self.next_id)
             self.next_id += 1
+        return {"insert_count": len(ids), "ids": ids}
 
     def query(self, name, filter="", output_fields=(), limit=16384, **_):
         found = [r for r in self.rows.values() if matches(r, filter)][:limit]
@@ -220,3 +235,64 @@ class FakeS3:
         if more:
             reply["NextContinuationToken"] = page[-1]
         return reply
+
+
+class FakeTables:
+    """PostgreSQL with the truchat_db_tables and truchat_db_rows tables of v1/db (storage.py)."""
+
+    def __init__(self):
+        self.tables, self.rows, self.commits, self.rollbacks = {}, {}, 0, 0
+
+    def cursor(self):
+        return _TablesCursor(self)
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+
+class _TablesCursor:
+    def __init__(self, pg):
+        self.pg, self.result = pg, []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def execute(self, sql, params=()):
+        sql = " ".join(sql.split())
+        if sql.startswith("CREATE TABLE"):
+            return
+        if sql.startswith("DELETE FROM"):
+            target = self.pg.rows if "truchat_db_rows" in sql else self.pg.tables
+            for key in [k for k in target if k[:len(params)] == tuple(params)]:
+                del target[key]
+            return
+        if sql.startswith("INSERT INTO truchat_db_tables"):
+            account, schema, table, columns, count, truncated = params
+            self.pg.tables[(account, schema, table)] = (json.loads(columns), count, truncated, FakeS3.now())
+            return
+        if sql.startswith("INSERT INTO truchat_db_rows"):
+            account, schema, table, row_no, data = params
+            self.pg.rows[(account, schema, table, row_no)] = json.loads(data)
+            return
+        if sql.startswith("SELECT source_schema, source_table, columns"):
+            self.result = sorted((s, t, *v) for (a, s, t), v in self.pg.tables.items() if a == params[0])
+            return
+        if sql.startswith("SELECT data FROM truchat_db_rows"):
+            account, schema, table, offset, limit = params
+            found = sorted((k[3], v) for k, v in self.pg.rows.items() if k[:3] == (account, schema, table))
+            self.result = [(v,) for _, v in found[offset:offset + limit]]
+            return
+        raise AssertionError(f"unexpected SQL: {sql}")
+
+    def executemany(self, sql, rows):
+        for params in rows:
+            self.execute(sql, params)
+
+    def fetchall(self):
+        return self.result

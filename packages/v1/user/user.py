@@ -127,7 +127,20 @@ def end_services(ctx, user):
     if not user:
         return
     owner = session.owner_id(user)
-    ctx.REDIS.delete(session.redis_key(ctx, f"mail-session:{owner}"), session.redis_key(ctx, f"db-session:{owner}"))
+    db_key = session.redis_key(ctx, f"db-session:{owner}")
+    drop_sqlite_file(ctx, owner, ctx.REDIS.get(db_key))
+    ctx.REDIS.delete(session.redis_key(ctx, f"mail-session:{owner}"), db_key)
+
+
+def drop_sqlite_file(ctx, owner, raw):
+    """A SQLite file uploaded to v1/db is kept only while its session lives: sign-out deletes it now,
+    instead of leaving it to v1/db's sweep hours later. Only the user's own folder is touched."""
+    try:
+        key = (json.loads(raw) if raw else {}).get("key") or ""
+        if key.startswith(f"databases/{owner}/") and ".." not in key and getattr(ctx, "S3_CLIENT", None) is not None:
+            ctx.S3_CLIENT.delete_object(Bucket=ctx.S3_DATA, Key=key)
+    except Exception as e:
+        print("could not delete the SQLite file at sign-out:", e.__class__.__name__, e)
 
 
 def main(args, ctx=None):

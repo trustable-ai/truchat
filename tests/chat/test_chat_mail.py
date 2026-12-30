@@ -59,7 +59,7 @@ def test_chat_searches_the_signed_in_users_mailbox(ctx):
     chat = llm_for(ctx, token=ctx.alice, mail=True)
     chat.retrieve("invoice")
     assert [s["key"] for s in chat.sources] == ["INBOX/1"]
-    assert EXPIRED not in system_text(chat)
+    assert EXPIRED not in system_text(chat) and not list(chat.expired())
 
 
 def test_chat_never_uses_another_users_mailbox(ctx):
@@ -72,7 +72,8 @@ def test_chat_never_uses_another_users_mailbox(ctx):
 def test_mail_true_without_a_mailbox_session_says_it_expired(ctx):
     chat = llm_for(ctx, token=ctx.alice, mail=True)
     chat.retrieve("invoice")
-    assert chat.sources == [] and EXPIRED in system_text(chat)
+    # told to the user directly, before the answer (see LLM.expired), not left to the model
+    assert chat.sources == [] and any("email session has expired" in line for line in chat.expired())
 
 
 def test_mail_false_without_a_mailbox_session_says_nothing(ctx):

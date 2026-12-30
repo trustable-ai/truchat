@@ -1,6 +1,6 @@
 from openai import OpenAI
 import os, socket, time, json, pathlib
-import docs_search, mail_search
+import db_search, docs_search, mail_search
 import session
 
 # load the instruction file
@@ -40,6 +40,8 @@ class LLM:
         # "mail": true says the browser thinks the mailbox is connected, to tell the user when it expired
         self.mail = str(args.get("mail")).lower() in ("true", "1") if self.owner else False
         self.mail_account = mail_search.account_for(ctx, self.owner) if self.owner else None
+        self.db = args.get("db") in (True, "true", 1, "1") if self.owner else False
+        self.db_account = db_search.account_for(ctx, self.owner) if self.db else None
         # urls
         self.ai = OpenAI(base_url=self.base_url, api_key=self.api_key)
 
@@ -90,16 +92,24 @@ class LLM:
         return out
 
     def retrieve(self, inp):
-        """Add matching document and email excerpts as a system message before the question."""
-        self.sources = docs_search.search(self.milvus, self.owner, inp) + mail_search.search(self.milvus, self.mail_account, inp)
-        if self.mail and not self.mail_account:
-            self.messages.append({"role": "system", "content":
-                "The user's email session has expired. If they ask about their emails, tell them to sign in to the mailbox again."})
+        """Add matching document, email and database excerpts as a system message before the question."""
+        mail = [{"source": "mail", **r} for r in mail_search.search(self.milvus, self.mail_account, inp)]
+        found = docs_search.search(self.milvus, self.owner, inp) + mail + db_search.search(self.milvus, self.db_account, inp)
+        # only the excerpts that fit, numbered as the model sees them: sources[i - 1] is the excerpt cited as [i]
+        self.sources = docs_search.excerpts(found)
         msg = docs_search.context_message(self.sources)
         if msg:
             self.messages.append({"role": "system", "content": msg})
 
+    def expired(self):
+        """Tell the user which sign-in has expired: not left to the model, which may forget it."""
+        if self.mail and not self.mail_account:
+            yield "Your email session has expired: sign in to the mailbox again to use your emails.\n\n"
+        if self.db and not self.db_account:
+            yield "Your database session has expired: sign in to the database again to use its data.\n\n"
+
     def _ask(self, inp):
+        yield from self.expired()
         self.retrieve(inp)
         self.messages.append({"role": "user", "content": inp})
         print(f"context: {len(self.context)}\ninstruct: {len(self.instruct)}\nmessages: {len(self.messages)}\nsources: {len(self.sources)}")
