@@ -94,20 +94,32 @@ class _UserCursor:
         return self.row
 
 
-CONDITION = re.compile(r'^(\w+) (==|>=) (".*"|-?\d+)$')
+CONDITION = re.compile(r'^(\w+) (==|>=|like) (".*"|-?\d+)$')
+
+
+def condition(row, part):
+    m = CONDITION.match(part.strip())
+    assert m, f"filter not understood by the fake: {part}"
+    field, op, value = m.groups()
+    value = json.loads(value)
+    if op == "like":
+        pattern = ".*".join(re.escape(p) for p in value.split("%"))
+        return re.fullmatch(pattern, str(row.get(field, "")), re.S) is not None
+    if op == "==":
+        return row.get(field) == value
+    return row.get(field, 0) >= value
 
 
 def matches(row, expr):
+    """Conditions joined by "and"; a condition can be "(a or b or ...)", as Milvus filters allow."""
     if not expr:
         return True
     for part in expr.split(" and "):
-        m = CONDITION.match(part.strip())
-        assert m, f"filter not understood by the fake: {part}"
-        field, op, value = m.groups()
-        value = json.loads(value)
-        if op == "==" and row.get(field) != value:
-            return False
-        if op == ">=" and not row.get(field, 0) >= value:
+        part = part.strip()
+        if part.startswith("(") and part.endswith(")"):
+            if not any(condition(row, p) for p in part[1:-1].split(" or ")):
+                return False
+        elif not condition(row, part):
             return False
     return True
 
